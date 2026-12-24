@@ -230,7 +230,7 @@ async fn start_daemon() -> Result<()> {
     let unit = format!("--unit=qemu-mcp-{}", std::process::id());
     let mut command = tokio::process::Command::new("systemd-run");
     command.args(["--user", "--collect", "--quiet", &unit, "--description=qemu-mcp daemon"]);
-    command.arg("--property=SyslogIdentifier=qemu-mcp");
+    command.args(["--property=SyslogIdentifier=qemu-mcp", "--property=Restart=on-failure"]);
     if let Some(config) = std::env::var_os("QEMU_MCP_CONFIG") {
         let mut setting = std::ffi::OsString::from("--setenv=QEMU_MCP_CONFIG=");
         setting.push(config);

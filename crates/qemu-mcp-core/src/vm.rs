@@ -452,6 +452,10 @@ impl Vm {
     /// that asked for it is gone.
     pub async fn save(self: &Arc<Self>, progress: &Progress) -> Result<Vec<String>> {
         let _guard = self.lifecycle.lock().await;
+        self.save_locked(progress).await
+    }
+
+    async fn save_locked(self: &Arc<Self>, progress: &Progress) -> Result<Vec<String>> {
         let mut lines = self.wind_down(progress).await;
         let (ours, session) = {
             let state = self.state();
@@ -570,9 +574,9 @@ impl Vm {
 
     /// Called every few seconds. `connected` says whether the MCP server of the holder is there.
     pub async fn tick(self: &Arc<Self>, connected: impl Fn(&str) -> bool) {
-        if self.is_starting_or_saving() {
-            return;
-        }
+        // Decide and save under one lock: a session that starts the VM right now must not see
+        // it saved for reasons that are over.
+        let Ok(_guard) = self.lifecycle.try_lock() else { return };
         let Some((ours, renew, reason)) = self.why_save(connected) else { return };
         if let Some(session) = renew
             && let Some(hook) = &self.global.hooks.renew
@@ -604,7 +608,7 @@ impl Vm {
             return;
         }
         eprintln!("{}: saving, {reason}", self.name);
-        match self.save(&quiet()).await {
+        match self.save_locked(&quiet()).await {
             Ok(lines) => eprintln!("{}", lines.join(" ")),
             Err(e) => eprintln!("{e:#}"),
         }

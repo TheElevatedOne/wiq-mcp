@@ -339,7 +339,7 @@ impl Backend for Libvirt {
 
 fn usb_xml(device: &UsbAddress) -> String {
     format!(
-        "<hostdev mode='subsystem' type='usb' managed='yes'><source><address bus='{}' device='{}'/></source>\
+        "<hostdev mode='subsystem' type='usb'><source><address bus='{}' device='{}'/></source>\
          <alias name='{}'/></hostdev>",
         device.bus,
         device.device,

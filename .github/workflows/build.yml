@@ -1,0 +1,72 @@
+# Builds qemu-mcp on Arch Linux and its helper for Windows guests, and lints both.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host (Arch Linux x86_64)
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed git rust libvirt
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-host-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        run: cargo build --release --locked
+      - name: Lint
+        run: |
+          # Arch has the newest toolchain: a new lint or format rule is a warning, not a failure.
+          cargo fmt --all --check || echo "::warning::cargo fmt would change files"
+          cargo clippy --release --locked
+      - name: Completions are up to date
+        run: |
+          ./target/release/qemu-mcp completions bash | diff - completions/qemu-mcp.bash
+          ./target/release/qemu-mcp completions zsh | diff - completions/_qemu-mcp
+          ./target/release/qemu-mcp completions fish | diff - completions/qemu-mcp.fish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-mcp-linux-x86_64
+          path: target/release/qemu-mcp
+
+  guest:
+    name: Helper (Windows x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the cross-compiler
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-gnu
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-guest-${{ hashFiles('Cargo.lock') }}
+      - name: Build and lint
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-gnu -p qemu-mcp-guest
+          cargo clippy --release --locked --target x86_64-pc-windows-gnu -p qemu-mcp-guest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-mcp-guest-windows-x86_64
+          path: target/x86_64-pc-windows-gnu/release/qemu-mcp-guest.exe

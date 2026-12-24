@@ -53,7 +53,15 @@ impl Daemon {
 
     /// A VM of the config. One that is in use keeps the config it was started with.
     pub fn vm(&self, name: Option<&str>) -> Result<Arc<Vm>> {
-        let config = self.config()?;
+        let config = match self.config() {
+            Ok(config) => config,
+            // A mistake in the file must not keep a running VM from being saved.
+            Err(e) => {
+                let vms = self.vms();
+                let mut in_use = vms.iter().filter(|vm| vm.in_use() && name.is_none_or(|n| n == vm.name));
+                return in_use.next().cloned().ok_or(e);
+            }
+        };
         let (name, vm_config) = config.pick(name)?;
         let mut vms = self.vms.lock().unwrap();
         if let Some(vm) = vms.get(&name)

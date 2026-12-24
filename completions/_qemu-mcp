@@ -1,0 +1,936 @@
+#compdef qemu-mcp
+
+autoload -U is-at-least
+
+_qemu-mcp() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'-V[Print version]' \
+'--version[Print version]' \
+":: :_qemu-mcp_commands" \
+"*::: :->qemu-mcp" \
+&& ret=0
+    case $state in
+    (qemu-mcp)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-command-$line[1]:"
+        case $line[1] in
+            (serve)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(setup)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::name:_default' \
+&& ret=0
+;;
+(doctor)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::name:_default' \
+&& ret=0
+;;
+(vm)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_qemu-mcp__subcmd__vm_commands" \
+"*::: :->vm" \
+&& ret=0
+
+    case $state in
+    (vm)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-vm-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::purpose -- What for, shown to others who want to use the VM:_default' \
+&& ret=0
+;;
+(save)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_qemu-mcp__subcmd__vm__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-vm-help-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(save)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(shot)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::output -- File to write:_files' \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+'--as=[Whose rights the command gets]:RUN_AS:(user admin system)' \
+'--shell=[]:SHELL:(powershell cmd sh)' \
+'--cwd=[Folder in the guest]:CWD:_default' \
+'--timeout=[Seconds until the command continues in the background]:TIMEOUT:_default' \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::command:_default' \
+&& ret=0
+;;
+(usb)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_qemu-mcp__subcmd__usb_commands" \
+"*::: :->usb" \
+&& ret=0
+
+    case $state in
+    (usb)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-usb-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(attach)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':device -- vendor\:product, part of the name, or port:_default' \
+&& ret=0
+;;
+(detach)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::device:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_qemu-mcp__subcmd__usb__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-usb-help-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(detach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(capture)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_qemu-mcp__subcmd__capture_commands" \
+"*::: :->capture" \
+&& ret=0
+
+    case $state in
+    (capture)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-capture-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+'--name=[Name of the files]:NAME:_default' \
+'--folder=[Folder for the files]:FOLDER:_default' \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':kind:((usb\:"USBPcap in the guest"
+usb-host\:"usbmon on this computer"
+network\:"pktmon"
+files-registry\:"Process Monitor"
+screen\:"Pictures of the screen"))' \
+&& ret=0
+;;
+(mark)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':label:_default' \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::name:_default' \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_qemu-mcp__subcmd__capture__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-capture-help-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(mark)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(call)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':tool:_default' \
+'::arguments -- For example '\''{"window"\: "Notepad"}'\'':_default' \
+&& ret=0
+;;
+(tools)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::tool -- With the arguments of this tool:_default' \
+&& ret=0
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::action:(path example check)' \
+&& ret=0
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':shell:(bash elvish fish powershell zsh)' \
+&& ret=0
+;;
+(daemon)
+_arguments "${_arguments_options[@]}" : \
+'--vm=[VM from the config, if there are several]:NAME:_default' \
+'--json[Print the answer as JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_qemu-mcp__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-help-command-$line[1]:"
+        case $line[1] in
+            (serve)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(setup)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(doctor)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(vm)
+_arguments "${_arguments_options[@]}" : \
+":: :_qemu-mcp__subcmd__help__subcmd__vm_commands" \
+"*::: :->vm" \
+&& ret=0
+
+    case $state in
+    (vm)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-help-vm-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(save)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(shot)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(usb)
+_arguments "${_arguments_options[@]}" : \
+":: :_qemu-mcp__subcmd__help__subcmd__usb_commands" \
+"*::: :->usb" \
+&& ret=0
+
+    case $state in
+    (usb)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-help-usb-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(detach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(capture)
+_arguments "${_arguments_options[@]}" : \
+":: :_qemu-mcp__subcmd__help__subcmd__capture_commands" \
+"*::: :->capture" \
+&& ret=0
+
+    case $state in
+    (capture)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:qemu-mcp-help-capture-command-$line[1]:"
+        case $line[1] in
+            (start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(mark)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(call)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(tools)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(daemon)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+}
+
+(( $+functions[_qemu-mcp_commands] )) ||
+_qemu-mcp_commands() {
+    local commands; commands=(
+'serve:MCP server on standard input and output. Claude Code starts this' \
+'setup:Install drivers, guest agent and helper in a Windows guest' \
+'doctor:Check config, VM and guest, and name what is missing' \
+'vm:Start, save and inspect the VM' \
+'shot:Save a screenshot as a file' \
+'run:Run a command in the guest' \
+'usb:List, attach and detach USB devices' \
+'capture:Record USB, network, files and registry, or the screen' \
+'call:Call any tool with its arguments as JSON' \
+'tools:List the tools' \
+'config:Show where the config is, print an example, or check it' \
+'completions:Print the completions for a shell' \
+'daemon:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__call_commands] )) ||
+_qemu-mcp__subcmd__call_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp call commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture_commands] )) ||
+_qemu-mcp__subcmd__capture_commands() {
+    local commands; commands=(
+'start:' \
+'mark:Write a label into the running captures' \
+'stop:End one capture, or all of them, and copy the files' \
+'list:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp capture commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__help_commands() {
+    local commands; commands=(
+'start:' \
+'mark:Write a label into the running captures' \
+'stop:End one capture, or all of them, and copy the files' \
+'list:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp capture help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__help__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture help help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__help__subcmd__list_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture help list commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__help__subcmd__mark_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__help__subcmd__mark_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture help mark commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__help__subcmd__start_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__help__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture help start commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__help__subcmd__stop_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__help__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture help stop commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__list_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture list commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__mark_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__mark_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture mark commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__start_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture start commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__capture__subcmd__stop_commands] )) ||
+_qemu-mcp__subcmd__capture__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp capture stop commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__completions_commands] )) ||
+_qemu-mcp__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp completions commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__config_commands] )) ||
+_qemu-mcp__subcmd__config_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp config commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__daemon_commands] )) ||
+_qemu-mcp__subcmd__daemon_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp daemon commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__doctor_commands] )) ||
+_qemu-mcp__subcmd__doctor_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp doctor commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__help_commands() {
+    local commands; commands=(
+'serve:MCP server on standard input and output. Claude Code starts this' \
+'setup:Install drivers, guest agent and helper in a Windows guest' \
+'doctor:Check config, VM and guest, and name what is missing' \
+'vm:Start, save and inspect the VM' \
+'shot:Save a screenshot as a file' \
+'run:Run a command in the guest' \
+'usb:List, attach and detach USB devices' \
+'capture:Record USB, network, files and registry, or the screen' \
+'call:Call any tool with its arguments as JSON' \
+'tools:List the tools' \
+'config:Show where the config is, print an example, or check it' \
+'completions:Print the completions for a shell' \
+'daemon:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__call_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__call_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help call commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__capture_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__capture_commands() {
+    local commands; commands=(
+'start:' \
+'mark:Write a label into the running captures' \
+'stop:End one capture, or all of them, and copy the files' \
+'list:' \
+    )
+    _describe -t commands 'qemu-mcp help capture commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__capture__subcmd__list_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__capture__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help capture list commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__capture__subcmd__mark_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__capture__subcmd__mark_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help capture mark commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__capture__subcmd__start_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__capture__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help capture start commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__capture__subcmd__stop_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__capture__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help capture stop commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__completions_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help completions commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__config_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__config_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help config commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__daemon_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__daemon_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help daemon commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__doctor_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__doctor_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help doctor commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__run_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help run commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__serve_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__serve_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help serve commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__setup_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__setup_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help setup commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__shot_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__shot_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help shot commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__tools_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__tools_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help tools commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__usb_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__usb_commands() {
+    local commands; commands=(
+'list:Devices of this computer and which of them the config allows' \
+'attach:Hand a device to the VM' \
+'detach:Take a device back, or all of them' \
+    )
+    _describe -t commands 'qemu-mcp help usb commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__usb__subcmd__attach_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__usb__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help usb attach commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__usb__subcmd__detach_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__usb__subcmd__detach_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help usb detach commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__usb__subcmd__list_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__usb__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help usb list commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__vm_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__vm_commands() {
+    local commands; commands=(
+'start:Start the VM from its saved state and wait until it can be used' \
+'save:Take USB devices back, save the VM and turn it off' \
+'status:Who uses the VM and what runs in it' \
+    )
+    _describe -t commands 'qemu-mcp help vm commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__vm__subcmd__save_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__vm__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help vm save commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__vm__subcmd__start_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__vm__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help vm start commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__help__subcmd__vm__subcmd__status_commands] )) ||
+_qemu-mcp__subcmd__help__subcmd__vm__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp help vm status commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__run_commands] )) ||
+_qemu-mcp__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp run commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__serve_commands] )) ||
+_qemu-mcp__subcmd__serve_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp serve commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__setup_commands] )) ||
+_qemu-mcp__subcmd__setup_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp setup commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__shot_commands] )) ||
+_qemu-mcp__subcmd__shot_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp shot commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__tools_commands] )) ||
+_qemu-mcp__subcmd__tools_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp tools commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb_commands] )) ||
+_qemu-mcp__subcmd__usb_commands() {
+    local commands; commands=(
+'list:Devices of this computer and which of them the config allows' \
+'attach:Hand a device to the VM' \
+'detach:Take a device back, or all of them' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp usb commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__attach_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp usb attach commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__detach_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__detach_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp usb detach commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__help_commands() {
+    local commands; commands=(
+'list:Devices of this computer and which of them the config allows' \
+'attach:Hand a device to the VM' \
+'detach:Take a device back, or all of them' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp usb help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__help__subcmd__attach_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__help__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp usb help attach commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__help__subcmd__detach_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__help__subcmd__detach_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp usb help detach commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__help__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp usb help help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__help__subcmd__list_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp usb help list commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__usb__subcmd__list_commands] )) ||
+_qemu-mcp__subcmd__usb__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp usb list commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm_commands] )) ||
+_qemu-mcp__subcmd__vm_commands() {
+    local commands; commands=(
+'start:Start the VM from its saved state and wait until it can be used' \
+'save:Take USB devices back, save the VM and turn it off' \
+'status:Who uses the VM and what runs in it' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp vm commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__help_commands() {
+    local commands; commands=(
+'start:Start the VM from its saved state and wait until it can be used' \
+'save:Take USB devices back, save the VM and turn it off' \
+'status:Who uses the VM and what runs in it' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'qemu-mcp vm help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__help__subcmd__help_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp vm help help commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__help__subcmd__save_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__help__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp vm help save commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__help__subcmd__start_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__help__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp vm help start commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__help__subcmd__status_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp vm help status commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__save_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp vm save commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__start_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp vm start commands' commands "$@"
+}
+(( $+functions[_qemu-mcp__subcmd__vm__subcmd__status_commands] )) ||
+_qemu-mcp__subcmd__vm__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'qemu-mcp vm status commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_qemu-mcp" ]; then
+    _qemu-mcp "$@"
+else
+    compdef _qemu-mcp qemu-mcp
+fi
