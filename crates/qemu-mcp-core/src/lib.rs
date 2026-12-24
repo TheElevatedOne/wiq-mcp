@@ -1,0 +1,36 @@
+//! Everything behind the `qemu-mcp` program: a daemon that owns virtual machines, and the
+//! tools it offers to Claude and to the terminal.
+
+pub mod backend;
+pub mod capture;
+pub mod config;
+pub mod daemon;
+pub mod doctor;
+pub mod guest;
+pub mod input;
+pub mod ipc;
+pub mod reply;
+pub mod runlog;
+pub mod screen;
+pub mod setup;
+pub mod state_diff;
+pub mod tools;
+pub mod usb;
+pub mod vm;
+
+use std::path::PathBuf;
+
+/// Known hosts, inventories, the setup image.
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_default().join("qemu-mcp")
+}
+
+/// Logs of what was done.
+pub fn state_dir() -> PathBuf {
+    dirs::state_dir().unwrap_or_default().join("qemu-mcp")
+}
+
+/// Socket and state of the daemon.
+pub fn runtime_dir() -> PathBuf {
+    dirs::runtime_dir().unwrap_or_else(state_dir).join("qemu-mcp")
+}

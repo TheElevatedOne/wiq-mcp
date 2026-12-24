@@ -1,0 +1,74 @@
+# qemu-mcp: ~/.config/qemu-mcp/config.toml
+# Every value has a default. A VM needs only its section, for example:
+#
+#   [vm.win11]
+
+default_vm = "win11"
+
+[defaults]
+output_dir = "captures"          # results, inside the project of the calling session
+idle_save_minutes = 15           # save a VM that nobody has used for this long, 0 = never
+busy_limit_minutes = 240         # jobs and captures keep it awake, but no longer than this
+min_free_ram_gb = 3              # has to stay free after the VM has started
+max_text = 20000                 # characters in one answer, the rest goes into a file
+# guest_helper = "~/qemu-mcp-guest.exe"   # if it is not beside qemu-mcp or in ../lib/qemu-mcp
+
+# ---------------------------------------------------------------- Windows, libvirt
+
+[vm.win11]
+backend = "libvirt"              # libvirt | qmp
+uri = "qemu:///system"
+domain = "win11"                 # name of the section by default
+os = "windows"                   # windows | linux | other
+
+[vm.win11.lifecycle]
+start = "resume"                 # resume | boot
+stop = "save"                    # save | shutdown | leave-running
+no_saved_state = "boot"          # boot | refuse
+sync_clock = true                # the clock is wrong after resuming
+resume_timeout_s = 60
+boot_timeout_s = 300
+
+[vm.win11.guest]
+channel = "helper"               # helper | agent | ssh | none
+keyboard = "en-us"
+
+[vm.win11.screen]
+max_edge = 1920                  # larger screens are scaled down
+format = "png"                   # png | jpeg
+
+[vm.win11.usb]
+allow = []                       # "vendor:product" or "vendor:*", nothing else can be attached
+follow_id_changes = true         # attach a device again when it returns with another ID
+
+[vm.win11.files]                 # folders of the host. Without them: the project of the session
+read = []
+write = []
+
+[vm.win11.confirm]               # ask the user first
+actions = ["checkpoint_restore", "power_off", "discard_saved_state"]
+
+# ---------------------------------------------------------------- Linux, over SSH
+
+[vm.debian]
+uri = "qemu:///session"
+domain = "debian13"
+os = "linux"
+lifecycle = { start = "boot", stop = "shutdown" }
+guest = { channel = "ssh", user = "me", key = "~/.local/share/qemu-mcp/keys/debian" }
+
+# ---------------------------------------------------------------- any QEMU process
+
+[vm.scratch]                     # screen, mouse and keyboard only
+backend = "qmp"
+socket = "/run/user/1000/scratch.qmp"
+os = "other"
+
+# ---------------------------------------------------------------- hooks
+
+[hooks]                          # shell commands, run in the folder of the session
+# before_start = "my-ram-broker claim 8G"   # if it fails, the VM is not started
+# renew = "my-ram-broker claim 8G"          # every renew_minutes while the VM is in use
+# renew_minutes = 60
+# after_save = "my-ram-broker release"
+# pass_env = ["CLAUDE_CODE_SESSION_ID"]     # variables of the session that hooks may see

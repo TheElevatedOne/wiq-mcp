@@ -1,0 +1,277 @@
+//! Host USB devices: which may go into a VM, and following a device that changes its ID.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use nusb::{DeviceInfo, MaybeFuture};
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{UsbAddress, on};
+use crate::config::UsbPattern;
+use crate::reply::hinted;
+use crate::vm::Vm;
+
+const HUB: u8 = 9;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub vendor: u16,
+    pub product: u16,
+    pub name: String,
+    pub bus: u8,
+    pub address: u8,
+    /// Name in sysfs, such as `1-4.2`: the physical port.
+    pub port: String,
+    pub hub: bool,
+}
+
+impl Device {
+    pub fn from_info(info: &DeviceInfo) -> Self {
+        let name = [info.manufacturer_string(), info.product_string()];
+        let name = name.into_iter().flatten().map(str::trim).collect::<Vec<_>>().join(" ");
+        Self {
+            vendor: info.vendor_id(),
+            product: info.product_id(),
+            name: if name.is_empty() { "(no name)".into() } else { name },
+            bus: info.busnum(),
+            address: info.device_address(),
+            port: info.sysfs_path().file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            hub: info.class() == HUB,
+        }
+    }
+
+    pub fn id(&self) -> String {
+        format!("{:04x}:{:04x}", self.vendor, self.product)
+    }
+
+    /// Whether a Linux driver uses the device again.
+    fn has_driver(&self) -> bool {
+        let prefix = format!("{}:", self.port);
+        let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else { return false };
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .any(|e| Path::new(&e.path()).join("driver").exists())
+    }
+}
+
+pub fn devices() -> Result<Vec<Device>> {
+    Ok(nusb::list_devices().wait()?.map(|d| Device::from_info(&d)).collect())
+}
+
+/// A device that was handed to the VM.
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub device: Device,
+    /// How the hypervisor knows it. Nothing while the device is off the bus.
+    pub address: Option<UsbAddress>,
+    pub pattern: UsbPattern,
+    pub gone_since: Option<Instant>,
+    /// IDs it had, for the answer.
+    pub history: Vec<String>,
+}
+
+/// Bus and address of the devices in the VM. Shared with usbmon captures.
+pub type Watched = Arc<Mutex<HashSet<(u8, u8)>>>;
+
+fn new_address(device: &Device) -> UsbAddress {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    // libvirt keeps only aliases that start with "ua-".
+    let alias = format!("ua-qemu-mcp-usb-{}-{number}", std::process::id());
+    UsbAddress { bus: device.bus, device: device.address, alias }
+}
+
+/// Finds the device that `wanted` means: `vendor:product`, `vendor`, a port or part of the name.
+pub fn find(wanted: &str, allowed: &[UsbPattern]) -> Result<(Device, UsbPattern)> {
+    let all = devices()?;
+    let lower = wanted.to_lowercase();
+    let pattern = UsbPattern::parse(wanted).or_else(|_| UsbPattern::parse(&format!("{wanted}:*"))).ok();
+    let is_meant = |d: &Device| {
+        pattern.is_some_and(|p| p.matches(d.vendor, d.product))
+            || d.port == wanted
+            || (lower.len() > 2 && d.name.to_lowercase().contains(&lower))
+    };
+    let meant: Vec<&Device> = all.iter().filter(|d| is_meant(d)).collect();
+    if meant.is_empty() {
+        return Err(hinted(format!("no USB device matches \"{wanted}\""), "call usb with action list"));
+    }
+    let mut usable = meant.iter().filter_map(|d| {
+        let pattern = allowed.iter().find(|p| p.matches(d.vendor, d.product))?;
+        (!d.hub).then_some(((*d).clone(), *pattern))
+    });
+    match (usable.next(), usable.next()) {
+        (Some(one), None) => Ok(one),
+        (Some(_), Some(_)) => bail!("several devices match \"{wanted}\". Name the port, such as {}", meant[0].port),
+        (None, _) => Err(hinted(
+            format!("{} {} is not in `usb.allow` of this VM", meant[0].id(), meant[0].name),
+            "ask the user whether it may be added to the config. Never attach devices they are working with",
+        )),
+    }
+}
+
+impl Vm {
+    pub async fn usb_attach(self: &Arc<Self>, wanted: &str) -> Result<Attachment> {
+        let allowed: Vec<UsbPattern> =
+            self.config.usb.allow.iter().map(|p| UsbPattern::parse(p)).collect::<Result<_>>()?;
+        let (device, pattern) = find(wanted, &allowed)?;
+        let known = self.state().usb.iter().any(|a| a.address.is_some() && a.device == device);
+        if known {
+            bail!("{} {} is already in the VM", device.id(), device.name);
+        }
+        let address = new_address(&device);
+        let target = address.clone();
+        on(&self.backend, move |b| b.usb_attach(&target)).await?;
+        let attachment =
+            Attachment { history: vec![device.id()], device, address: Some(address), pattern, gone_since: None };
+        let mut state = self.state();
+        state.usb.retain(|a| a.device.port != attachment.device.port);
+        state.usb.push(attachment.clone());
+        drop(state);
+        self.usb_changed();
+        Ok(attachment)
+    }
+
+    /// Takes devices back and reports whether Linux uses them again.
+    pub async fn usb_detach(self: &Arc<Self>, wanted: Option<&str>) -> Result<Vec<String>> {
+        let taken: Vec<Attachment> = {
+            let mut state = self.state();
+            let is_meant = |a: &Attachment| {
+                wanted.is_none_or(|w| {
+                    let w = w.to_lowercase();
+                    a.device.id().starts_with(w.trim_end_matches(":*"))
+                        || a.device.port == w
+                        || a.device.name.to_lowercase().contains(&w)
+                })
+            };
+            let (taken, kept) = std::mem::take(&mut state.usb).into_iter().partition(is_meant);
+            state.usb = kept;
+            taken
+        };
+        self.usb_changed();
+        let mut lines = Vec::new();
+        for attachment in taken {
+            let what = format!("{} {}", attachment.device.id(), attachment.device.name);
+            let Some(address) = attachment.address else {
+                lines.push(format!("{what}: was not on the bus"));
+                continue;
+            };
+            if let Err(e) = on(&self.backend, move |b| b.usb_detach(&address)).await {
+                lines.push(format!("{what}: could not be detached: {e:#}"));
+                continue;
+            }
+            lines.push(match back_on_linux(&attachment.device).await {
+                Some(id) => format!("{what}: back on Linux as {id}"),
+                None => format!("{what}: detached, but no Linux driver has taken it yet. Unplugging it once helps"),
+            });
+        }
+        Ok(lines)
+    }
+
+    fn usb_changed(&self) {
+        let state = self.state();
+        let mut watched = self.watched.lock().unwrap();
+        *watched = state.usb.iter().filter_map(|a| a.address.as_ref()).map(|a| (a.bus, a.device)).collect();
+    }
+
+    /// A device appeared on the host. Takes it if it is one that left the VM.
+    pub async fn usb_arrived(self: &Arc<Self>, device: Device) {
+        if !self.config.usb.follow_id_changes || device.hub {
+            return;
+        }
+        let stale = {
+            let mut state = self.state();
+            // The same port first: the user may own two devices of one vendor.
+            let mut candidates: Vec<&mut Attachment> = state
+                .usb
+                .iter_mut()
+                .filter(|a| a.pattern.matches(device.vendor, device.product))
+                .filter(|a| a.gone_since.is_some() || a.device.port == device.port)
+                .collect();
+            candidates.sort_by_key(|a| a.device.port != device.port);
+            let Some(attachment) = candidates.into_iter().next() else { return };
+            attachment.device = device.clone();
+            attachment.gone_since = None;
+            if attachment.history.last() != Some(&device.id()) {
+                attachment.history.push(device.id());
+            }
+            attachment.address.take()
+        };
+        let begin = Instant::now();
+        // The device file can take a moment to appear.
+        for attempt in 0..8 {
+            let address = new_address(&device);
+            let target = address.clone();
+            match on(&self.backend, move |b| b.usb_attach(&target)).await {
+                Ok(()) => {
+                    let still_wanted = {
+                        let mut state = self.state();
+                        let attachment = state.usb.iter_mut().find(|a| a.device == device);
+                        let wanted = attachment.map(|a| a.address = Some(address.clone())).is_some();
+                        if wanted {
+                            state.events.push(format!(
+                                "{} came back as {} and was attached again after {} ms",
+                                device.name,
+                                device.id(),
+                                begin.elapsed().as_millis()
+                            ));
+                        }
+                        wanted
+                    };
+                    if !still_wanted {
+                        // A tool detached it in the meantime.
+                        let _ = on(&self.backend, move |b| b.usb_detach(&address)).await;
+                    }
+                    break;
+                }
+                Err(e) if attempt == 7 => {
+                    let mut state = self.state();
+                    state.events.push(format!("{} could not be attached again: {e:#}", device.id()));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(60 << attempt.min(4))).await,
+            }
+        }
+        self.usb_changed();
+        if let Some(stale) = stale {
+            let _ = on(&self.backend, move |b| b.usb_detach(&stale)).await;
+        }
+    }
+
+    /// Some device left the bus. Marks the attachments that are no longer there.
+    pub async fn usb_left(self: &Arc<Self>) {
+        let Ok(present) = devices() else { return };
+        let stale: Vec<UsbAddress> = {
+            let mut state = self.state();
+            state
+                .usb
+                .iter_mut()
+                .filter(|a| a.gone_since.is_none())
+                .filter(|a| !present.iter().any(|d| d.bus == a.device.bus && d.address == a.device.address))
+                .filter_map(|a| {
+                    a.gone_since = Some(Instant::now());
+                    a.address.take()
+                })
+                .collect()
+        };
+        self.usb_changed();
+        for address in stale {
+            let _ = on(&self.backend, move |b| b.usb_detach(&address)).await;
+        }
+    }
+}
+
+/// Waits until a driver has the device, under whatever ID it returned.
+async fn back_on_linux(device: &Device) -> Option<String> {
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = devices().unwrap_or_default().into_iter().find(|d| d.port == device.port);
+        if let Some(now) = now.filter(Device::has_driver) {
+            return Some(now.id());
+        }
+    }
+    None
+}

@@ -1,0 +1,420 @@
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex, Once};
+
+use anyhow::{Context, Result, anyhow, bail};
+use image::RgbImage;
+use serde_json::Value;
+use virt::connect::Connect;
+use virt::domain::{Domain, DomainState};
+use virt::enumutil::Enum;
+use virt::stream::Stream;
+use virt::sys;
+
+use super::{Backend, ChannelIo, Power, UsbAddress, command_json, unwrap_return};
+use crate::reply::hinted;
+
+pub struct Libvirt {
+    uri: String,
+    domain: String,
+    connection: Mutex<Option<Connect>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Checkpoint {
+    pub name: String,
+    pub created: i64,
+    pub description: String,
+    pub current: bool,
+}
+
+impl Libvirt {
+    pub fn new(uri: &str, domain: &str) -> Self {
+        static QUIET: Once = Once::new();
+        // libvirt prints every error to stderr by default; they are all returned as well.
+        QUIET.call_once(virt::error::clear_error_callback);
+        Self { uri: uri.into(), domain: domain.into(), connection: Mutex::new(None) }
+    }
+
+    fn connect(&self) -> Result<Connect> {
+        let mut slot = self.connection.lock().unwrap();
+        if let Some(connection) = slot.as_ref()
+            && connection.is_alive().unwrap_or(false)
+        {
+            return Ok(connection.clone());
+        }
+        *slot = None;
+        let connection = self.connect_new()?;
+        *slot = Some(connection.clone());
+        Ok(connection)
+    }
+
+    fn connect_new(&self) -> Result<Connect> {
+        Connect::open(Some(&self.uri)).map_err(|e| {
+            hinted(
+                format!("cannot reach libvirt at {}: {}", self.uri, e.message()),
+                "check that libvirtd runs and that the user is in the `libvirt` group",
+            )
+        })
+    }
+
+    pub fn domain(&self) -> Result<Domain> {
+        self.connect()?
+            .lookup_domain_by_name(&self.domain)
+            .map_err(|e| anyhow!("no VM \"{}\" at {}: {}", self.domain, self.uri, e.message()))
+    }
+
+    /// Definition of the running VM, or the one for the next boot.
+    pub fn xml(&self, next_boot: bool) -> Result<String> {
+        let flags = if next_boot { sys::VIR_DOMAIN_XML_INACTIVE } else { 0 };
+        self.domain()?.xml_desc(flags).map_err(plain)
+    }
+
+    /// Adds a device to the running VM and to its definition, so that a later boot has it too.
+    pub fn attach_for_good(&self, xml: &str) -> Result<()> {
+        let domain = self.domain()?;
+        let live = if domain.is_active().map_err(plain)? { sys::VIR_DOMAIN_AFFECT_LIVE } else { 0 };
+        domain.attach_device_flags(xml, live | sys::VIR_DOMAIN_AFFECT_CONFIG).map_err(plain)
+    }
+
+    pub fn attach_live(&self, xml: &str) -> Result<()> {
+        self.domain()?.attach_device_flags(xml, sys::VIR_DOMAIN_AFFECT_LIVE).map_err(plain)
+    }
+
+    pub fn detach_live(&self, xml: &str) -> Result<()> {
+        self.domain()?.detach_device_flags(xml, sys::VIR_DOMAIN_AFFECT_LIVE).map_err(plain)
+    }
+
+    /// Names of the virtio-serial ports in a definition.
+    pub fn channels(&self, next_boot: bool) -> Result<Vec<String>> {
+        let xml = self.xml(next_boot)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        Ok(doc
+            .descendants()
+            .filter(|n| n.has_tag_name("channel"))
+            .filter_map(|n| n.children().find(|c| c.has_tag_name("target"))?.attribute("name"))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub fn checkpoints(&self) -> Result<Vec<Checkpoint>> {
+        let mut found = Vec::new();
+        for snapshot in self.domain()?.list_all_snapshots(0).map_err(plain)? {
+            let xml = snapshot.xml_desc(0).map_err(plain)?;
+            let doc = roxmltree::Document::parse(&xml)?;
+            let text = |tag| {
+                doc.root_element().children().find(|n| n.has_tag_name(tag)).and_then(|n| n.text()).unwrap_or_default()
+            };
+            found.push(Checkpoint {
+                name: snapshot.name().map_err(plain)?,
+                created: text("creationTime").parse().unwrap_or(0),
+                description: text("description").to_owned(),
+                current: snapshot.is_current(0).unwrap_or(false),
+            });
+        }
+        found.sort_by_key(|c| c.created);
+        Ok(found)
+    }
+
+    /// Snapshot with disk and memory in files of their own. This also works for UEFI guests
+    /// whose variables are raw, which libvirt refuses to snapshot internally.
+    pub fn checkpoint_create(&self, name: &str, description: &str) -> Result<()> {
+        let xml = self.xml(false)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let mut disks = String::new();
+        let mut folder = None;
+        for disk in doc.descendants().filter(|n| n.has_tag_name("disk")) {
+            let child = |tag| disk.children().find(|c| c.has_tag_name(tag));
+            let Some(target) = child("target").and_then(|t| t.attribute("dev")) else { continue };
+            let file = child("source").and_then(|s| s.attribute("file"));
+            let writable = disk.attribute("device").unwrap_or("disk") == "disk" && child("readonly").is_none();
+            match file {
+                Some(file) if writable => {
+                    let path = std::path::Path::new(file);
+                    let dir = path.parent().context("the disk has no folder")?;
+                    let stem = path.file_name().unwrap_or_default().to_string_lossy();
+                    let stem = stem.split('.').next().unwrap_or("disk");
+                    let new = dir.join(format!("{stem}.{name}.qcow2"));
+                    folder.get_or_insert_with(|| (dir.to_owned(), stem.to_owned()));
+                    disks += &format!(
+                        "<disk name='{target}' snapshot='external'><source file='{}'/></disk>",
+                        escape(&new.to_string_lossy())
+                    );
+                }
+                None if writable => bail!("disk {target} is not a file. Checkpoints need file-based disks"),
+                _ => disks += &format!("<disk name='{target}' snapshot='no'/>"),
+            }
+        }
+        let (dir, stem) = folder.context("the VM has no disk that could be saved")?;
+        let memory = dir.join(format!("{stem}.{name}.mem"));
+        let xml = format!(
+            "<domainsnapshot><name>{}</name><description>{}</description>\
+             <memory snapshot='external' file='{}'/><disks>{disks}</disks></domainsnapshot>",
+            escape(name),
+            escape(description),
+            escape(&memory.to_string_lossy())
+        );
+        self.domain()?.create_snapshot_xml(&xml, sys::VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC).map_err(plain)?;
+        Ok(())
+    }
+
+    pub fn checkpoint_restore(&self, name: &str) -> Result<()> {
+        let snapshot = Domain::lookup_snapshot_by_name(&self.domain()?, name, 0).map_err(plain)?;
+        snapshot.revert(sys::VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING).map_err(plain)
+    }
+
+    pub fn checkpoint_delete(&self, name: &str) -> Result<()> {
+        Domain::lookup_snapshot_by_name(&self.domain()?, name, 0).map_err(plain)?.delete(0).map_err(plain)
+    }
+
+    /// How far a save has come: bytes done and in total.
+    pub fn save_progress(&self) -> Option<(u64, u64)> {
+        let stats = self.domain().ok()?.job_info().ok()?;
+        Some((stats.data_processed?, stats.data_total?)).filter(|(_, total)| *total > 0)
+    }
+}
+
+impl Backend for Libvirt {
+    fn libvirt(&self) -> Option<&Libvirt> {
+        Some(self)
+    }
+
+    fn power(&self) -> Result<Power> {
+        let domain = self.domain()?;
+        let (state, _) = domain.state().map_err(plain)?;
+        Ok(match state {
+            Enum::Known(DomainState::Running | DomainState::Blocked) => Power::Running,
+            Enum::Known(DomainState::Paused) => Power::Paused,
+            Enum::Known(DomainState::Shutoff) => Power::Off { saved: domain.has_managed_save(0).map_err(plain)? },
+            other => Power::Other(format!("{other:?}").to_lowercase()),
+        })
+    }
+
+    fn run_id(&self) -> Result<Option<String>> {
+        Ok(self.domain()?.id().map(|id| id.to_string()))
+    }
+
+    fn memory_bytes(&self) -> Result<Option<u64>> {
+        Ok(Some(self.domain()?.max_memory().map_err(plain)? * 1024))
+    }
+
+    fn start(&self) -> Result<()> {
+        self.domain()?.create().map_err(plain)
+    }
+
+    fn save(&self) -> Result<()> {
+        // A connection of its own: saving takes long, and others still want to ask for the state.
+        let connection = self.connect_new()?;
+        let domain = connection.lookup_domain_by_name(&self.domain).map_err(plain)?;
+        domain.managed_save(sys::VIR_DOMAIN_SAVE_RUNNING).map_err(plain)
+    }
+
+    fn pause(&self, on: bool) -> Result<()> {
+        let domain = self.domain()?;
+        if on { domain.suspend() } else { domain.resume() }.map_err(plain)
+    }
+
+    fn shutdown(&self) -> Result<()> {
+        self.domain()?.shutdown().map_err(plain)
+    }
+
+    fn power_off(&self) -> Result<()> {
+        self.domain()?.destroy().map_err(plain)
+    }
+
+    fn discard_saved_state(&self) -> Result<()> {
+        self.domain()?.managed_save_remove(0).map_err(plain)
+    }
+
+    fn screenshot(&self) -> Result<RgbImage> {
+        let connection = self.connect()?;
+        let domain = connection.lookup_domain_by_name(&self.domain).map_err(plain)?;
+        let stream = Stream::new(&connection, 0).map_err(plain)?;
+        domain.screenshot(&stream, 0, 0).map_err(plain)?;
+        let mut picture = Vec::new();
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            match stream.recv(&mut buffer).map_err(plain)? {
+                0 => break,
+                n => picture.extend_from_slice(&buffer[..n as usize]),
+            }
+        }
+        let _ = stream.finish();
+        Ok(image::load_from_memory(&picture).context("unreadable screenshot")?.into_rgb8())
+    }
+
+    fn keys(&self, codes: &[u16], hold_ms: u32) -> Result<()> {
+        let mut codes: Vec<u32> = codes.iter().map(|&c| c.into()).collect();
+        self.domain()?
+            .send_key(sys::VIR_KEYCODE_SET_LINUX, hold_ms, codes.as_mut_ptr(), codes.len() as i32, 0)
+            .map_err(plain)
+    }
+
+    fn monitor(&self, command: &str, arguments: Value) -> Result<Value> {
+        let text = self.domain()?.qemu_monitor_command(&command_json(command, arguments), 0).map_err(plain)?;
+        unwrap_return(command, &text)
+    }
+
+    fn agent(&self, command: &str, arguments: Value, timeout_s: i32) -> Result<Value> {
+        let text = self
+            .domain()?
+            .qemu_agent_command(&command_json(command, arguments), timeout_s, 0)
+            .map_err(|e| anyhow!("the guest agent does not answer: {}", e.message()))?;
+        unwrap_return(command, &text)
+    }
+
+    fn open_channel(&self, name: &str) -> Result<ChannelIo> {
+        let connection = self.connect_new()?;
+        let domain = connection.lookup_domain_by_name(&self.domain).map_err(plain)?;
+        let stream = Stream::new(&connection, 0).map_err(plain)?;
+        domain.open_channel(Some(name), &stream, sys::VIR_DOMAIN_CHANNEL_FORCE).map_err(plain)?;
+        let shared = Arc::new(Shared { stream: SyncStream(stream), _connection: connection });
+        let closing = shared.clone();
+        Ok(ChannelIo {
+            reader: Box::new(StreamIo(shared.clone())),
+            writer: Box::new(StreamIo(shared)),
+            close: Box::new(move || {
+                // SAFETY: the stream lives as long as `closing`.
+                unsafe { sys::virStreamAbort(closing.stream.0.as_ptr()) };
+            }),
+        })
+    }
+
+    fn usb_attach(&self, device: &UsbAddress) -> Result<()> {
+        self.attach_live(&usb_xml(device))
+    }
+
+    fn usb_detach(&self, device: &UsbAddress) -> Result<()> {
+        self.detach_live(&usb_xml(device))
+    }
+
+    fn set_network(&self, on: bool) -> Result<()> {
+        let xml = self.xml(false)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let mut found = false;
+        for interface in doc.descendants().filter(|n| n.has_tag_name("interface")) {
+            let state = if on { "up" } else { "down" };
+            let mut text = xml[interface.range()].to_owned();
+            match interface.children().find(|c| c.has_tag_name("link")) {
+                Some(link) => {
+                    let start = link.range().start - interface.range().start;
+                    let end = link.range().end - interface.range().start;
+                    text.replace_range(start..end, &format!("<link state='{state}'/>"));
+                }
+                None => {
+                    let end = text.rfind("</interface>").context("unexpected definition of the network card")?;
+                    text.insert_str(end, &format!("<link state='{state}'/>"));
+                }
+            }
+            self.domain()?.update_device_flags(&text, sys::VIR_DOMAIN_AFFECT_LIVE).map_err(plain)?;
+            found = true;
+        }
+        if !found {
+            bail!("the VM has no network card");
+        }
+        Ok(())
+    }
+
+    fn addresses(&self) -> Result<Vec<String>> {
+        let domain = self.domain()?;
+        for source in [
+            sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_LEASE,
+            sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_AGENT,
+            sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_ARP,
+        ] {
+            let found: Vec<String> = domain
+                .interface_addresses(source, 0)
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|i| i.addrs)
+                .map(|a| a.addr)
+                .filter(|a| !a.starts_with("127.") && !a.starts_with("fe80") && a != "::1")
+                .collect();
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+fn usb_xml(device: &UsbAddress) -> String {
+    format!(
+        "<hostdev mode='subsystem' type='usb' managed='yes'><source><address bus='{}' device='{}'/></source>\
+         <alias name='{}'/></hostdev>",
+        device.bus,
+        device.device,
+        escape(&device.alias)
+    )
+}
+
+pub fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&apos;").replace('"', "&quot;")
+}
+
+fn plain(error: virt::error::Error) -> anyhow::Error {
+    anyhow!("{}", error.message())
+}
+
+/// libvirt streams may be used from several threads; the crate only does not say so.
+struct SyncStream(Stream);
+// SAFETY: virStream is reference counted and locked by the connection it belongs to.
+unsafe impl Send for SyncStream {}
+unsafe impl Sync for SyncStream {}
+
+struct Shared {
+    stream: SyncStream,
+    _connection: Connect,
+}
+
+struct StreamIo(Arc<Shared>);
+
+impl Read for StreamIo {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.0.stream.0.recv(buffer) {
+            Ok(n) if n >= 0 => Ok(n as usize),
+            Ok(_) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(e) => Err(io::Error::other(e.message().to_owned())),
+        }
+    }
+}
+
+impl Write for StreamIo {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.0.stream.0.send(bytes) {
+            Ok(n) if n >= 0 => Ok(n as usize),
+            Ok(_) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(e) => Err(io::Error::other(e.message().to_owned())),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The state of libvirt's fake driver lives as long as the connection.
+    #[test]
+    fn lifecycle_on_the_fake_driver() {
+        let vm = Libvirt::new("test:///default", "test");
+        assert_eq!(vm.power().unwrap(), Power::Running);
+        vm.pause(true).unwrap();
+        assert_eq!(vm.power().unwrap(), Power::Paused);
+        vm.pause(false).unwrap();
+        vm.domain().unwrap().managed_save(0).unwrap();
+        assert_eq!(vm.power().unwrap(), Power::Off { saved: true });
+        vm.start().unwrap();
+        assert_eq!(vm.power().unwrap(), Power::Running);
+        assert!(!vm.domain().unwrap().has_managed_save(0).unwrap());
+        assert!(vm.screenshot().unwrap().width() > 0);
+        vm.keys(&[125, 19], 50).unwrap();
+    }
+
+    #[test]
+    fn names_are_escaped() {
+        assert_eq!(escape("a'b<c>&"), "a&apos;b&lt;c&gt;&amp;");
+    }
+}

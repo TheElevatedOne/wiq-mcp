@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/qemu-mcp-proto", "crates/qemu-mcp-core", "crates/qemu-mcp", "crates/qemu-mcp-guest"]
+# The guest helper is a Windows program: `make guest` builds it.
+default-members = ["crates/qemu-mcp-proto", "crates/qemu-mcp-core", "crates/qemu-mcp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/TheElevatedOne/qemu-mcp"
+publish = false
+
+[workspace.dependencies]
+qemu-mcp-proto = { path = "crates/qemu-mcp-proto" }
+qemu-mcp-core = { path = "crates/qemu-mcp-core" }
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+dirs = "6"
+fatfs = "0.3"
+flate2 = "1"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "pnm"] }
+libc = "0.2"
+nusb = "0.2"
+rmcp = { version = "3.17", features = ["server", "elicitation", "schemars", "transport-io"] }
+roxmltree = "0.21"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+toml = "1"
+virt = { version = "0.5", features = ["qemu"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

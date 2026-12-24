@@ -1,0 +1,404 @@
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use super::{Context, screen};
+use crate::backend::{Power, on};
+use crate::config::{Channel, Guarded, Os};
+use crate::reply::{Reply, hinted, human_size};
+use crate::vm::{Vm, available_ram};
+use crate::{doctor as checks, setup as guest_setup};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusArgs {
+    /// Only this VM. All of the config without it.
+    vm: Option<String>,
+}
+
+pub async fn status(cx: &Context, args: StatusArgs) -> Result<Reply> {
+    let config = cx.daemon.config()?;
+    let names: Vec<String> = match args.vm {
+        Some(name) => vec![name],
+        None => config.vm.keys().cloned().collect(),
+    };
+    if names.is_empty() {
+        bail!("the config has no VM yet: {}", crate::config::Config::path().display());
+    }
+    let mut text = format!("RAM available on the host: {}\n", human_size(available_ram().unwrap_or(0)));
+    for name in names {
+        let vm = cx.daemon.vm(Some(&name))?;
+        text += &match describe(cx, &vm).await {
+            Ok(text) => text,
+            Err(e) => format!("\n{name}: {e:#}\n"),
+        };
+    }
+    Ok(Reply::text(text))
+}
+
+async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
+    let power = on(&vm.backend, |b| b.power()).await?;
+    let mut text = format!("\n{}: {power}", vm.name);
+    if let Some(bytes) = on(&vm.backend, |b| b.memory_bytes()).await? {
+        text += &format!(", {} RAM", human_size(bytes));
+    }
+    if vm.is_starting_or_saving() {
+        text += ", being started or saved right now";
+    }
+    text.push('\n');
+    let helper = vm.guest.helper_connected().await.map(|h| h.version.clone());
+    let state = vm.state();
+    match &state.holder {
+        Some(holder) => {
+            let who =
+                if holder.session.id == cx.session.id { "this session".into() } else { holder.session.describe() };
+            let minutes = (chrono::Utc::now().timestamp() - holder.since) / 60;
+            text += &format!("  used by {who} for {minutes} min: {}\n", holder.purpose);
+        }
+        None if power.is_on() && state.ours.is_none() => text += "  nobody here uses it; somebody else started it\n",
+        None => text += "  free\n",
+    }
+    if !power.is_on() {
+        return Ok(text);
+    }
+    if let Some(version) = helper {
+        text += &format!("  helper {version} connected\n");
+    }
+    for attachment in &state.usb {
+        let place =
+            if attachment.address.is_some() { "in the VM" } else { "off the bus, attached again when it returns" };
+        text += &format!("  USB {} {}: {place}\n", attachment.device.id(), attachment.device.name);
+    }
+    for (number, job) in state.jobs.iter().filter(|(_, job)| !job.finished) {
+        text += &format!("  job {number}, {} s: {}\n", job.started.elapsed().as_secs(), job.command);
+    }
+    for (name, capture) in &state.captures {
+        text += &format!("  capture {name}: {}\n", capture.describe());
+    }
+    for (port, forward) in &state.forwards {
+        text += &format!("  guest port {port} is 127.0.0.1:{} here\n", forward.local);
+    }
+    if let Some(log) = &state.log {
+        text += &format!("  log of this run: {}\n", log.dir.display());
+    }
+    Ok(text)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartArgs {
+    /// VM from the config. Only needed if there are several.
+    vm: Option<String>,
+    /// What this session wants to do, for other sessions that are waiting.
+    #[serde(default)]
+    purpose: String,
+}
+
+pub async fn start(cx: &Context, args: StartArgs) -> Result<Reply> {
+    let vm = cx.any_vm(&args.vm)?;
+    let lines = vm.start(&cx.session, &args.purpose, &cx.progress).await?;
+    let reply = Reply::text(lines.join("\n"));
+    match screen::settle(&vm, Duration::from_secs(4)).await {
+        Ok((picture, _)) => {
+            let mut shown = screen::show(cx, &vm, picture, None)?;
+            let mut blocks = reply.blocks;
+            blocks.append(&mut shown.blocks);
+            Ok(Reply { blocks, failed: false })
+        }
+        Err(e) => Ok(reply.and_text(format!("No screenshot: {e:#}"))),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveArgs {
+    vm: Option<String>,
+    /// Only give the VM free for another session that is about to use it.
+    #[serde(default)]
+    leave_running: bool,
+}
+
+pub async fn save(cx: &Context, args: SaveArgs) -> Result<Reply> {
+    let vm = cx.any_vm(&args.vm)?;
+    if vm.state().holder.is_some() {
+        vm.check_holder(&cx.session)?;
+    } else if vm.state().ours.is_none() {
+        return Ok(Reply::text(format!("{} is not in use by this program, so there is nothing to save.", vm.name)));
+    }
+    if args.leave_running {
+        vm.release();
+        vm.remember();
+        let minutes = vm.global.defaults.idle_save_minutes;
+        return Ok(Reply::text(format!(
+            "{} is free and keeps running. It is saved after {minutes} min if nobody uses it.",
+            vm.name
+        )));
+    }
+    Ok(Reply::text(vm.save(&cx.progress).await?.join("\n")))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PauseArgs {
+    vm: Option<String>,
+    /// true freezes the VM, false lets it continue.
+    on: bool,
+}
+
+pub async fn pause(cx: &Context, args: PauseArgs) -> Result<Reply> {
+    let vm = cx.vm(&args.vm)?;
+    let freeze = args.on;
+    on(&vm.backend, move |b| b.pause(freeze)).await?;
+    if freeze {
+        return Ok(Reply::text("Paused. Other tools do not work until vm_pause with on=false."));
+    }
+    let _ = vm.guest.sync_clock().await;
+    Ok(Reply::text("The VM continues."))
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum CheckpointAction {
+    Create,
+    List,
+    /// Needs the user's consent.
+    Restore,
+    Delete,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointArgs {
+    vm: Option<String>,
+    action: CheckpointAction,
+    /// Letters, digits, - and _.
+    name: Option<String>,
+    /// What the VM looks like at this moment, for create.
+    #[serde(default)]
+    description: String,
+}
+
+pub async fn checkpoint(cx: &Context, args: CheckpointArgs) -> Result<Reply> {
+    let vm = match args.action {
+        CheckpointAction::List => cx.any_vm(&args.vm)?,
+        _ => cx.vm(&args.vm)?,
+    };
+    if vm.backend.libvirt().is_none() {
+        bail!("checkpoints need backend = \"libvirt\"");
+    }
+    if let CheckpointAction::List = args.action {
+        let found = on(&vm.backend, |b| b.libvirt().unwrap().checkpoints()).await?;
+        if found.is_empty() {
+            return Ok(Reply::text(format!("{} has no checkpoints.", vm.name)));
+        }
+        let lines = found.iter().map(|c| {
+            let time = chrono::DateTime::from_timestamp(c.created, 0)
+                .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default();
+            format!("{}{}  {time}  {}", c.name, if c.current { " (current)" } else { "" }, c.description)
+        });
+        return Ok(Reply::text(lines.collect::<Vec<_>>().join("\n")));
+    }
+    let Some(name) = args.name else { bail!("name the checkpoint") };
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+        bail!("the name of a checkpoint may only contain letters, digits, - and _");
+    }
+    let begin = Instant::now();
+    match args.action {
+        CheckpointAction::Create => {
+            if !vm.state().usb.is_empty() {
+                return Err(hinted(
+                    "a USB device is attached, and it cannot be part of a checkpoint",
+                    "detach it with usb, create the checkpoint, then attach it again",
+                ));
+            }
+            let captures = vm.state().captures.len();
+            if captures > 0 {
+                bail!("stop the running captures first");
+            }
+            cx.progress("Writing disk and memory. The VM stands still meanwhile");
+            vm.guest.disconnect().await;
+            let (id, description) = (name.clone(), args.description);
+            on(&vm.backend, move |b| b.libvirt().unwrap().checkpoint_create(&id, &description)).await?;
+            let _ = vm.guest.sync_clock().await;
+            Ok(Reply::text(format!("Checkpoint {name} was created in {} s.", begin.elapsed().as_secs())))
+        }
+        CheckpointAction::Restore => {
+            let question = format!(
+                "Put the virtual machine {} back to the checkpoint \"{name}\"? Everything done in it since then is lost.",
+                vm.name
+            );
+            cx.consent(&vm, Guarded::CheckpointRestore, question).await?;
+            let _ = vm.usb_detach(None).await;
+            vm.guest.disconnect().await;
+            let id = name.clone();
+            on(&vm.backend, move |b| b.libvirt().unwrap().checkpoint_restore(&id)).await?;
+            // The VM may have got a new number, and jobs of the old time are gone.
+            let run_id = on(&vm.backend, |b| b.run_id()).await?;
+            {
+                let mut state = vm.state();
+                state.jobs.clear();
+                state.captures.clear();
+                state.pipes.clear();
+                if state.ours.is_some() {
+                    state.ours = run_id;
+                }
+            }
+            vm.remember();
+            let lines = vm.start(&cx.session, "", &cx.progress).await?;
+            let reply = Reply::text(format!("{} is back at the checkpoint {name}.\n{}", vm.name, lines.join("\n")));
+            screen::look(cx, &vm, reply).await
+        }
+        CheckpointAction::Delete => {
+            cx.progress("Merging the checkpoint into the disk");
+            let id = name.clone();
+            on(&vm.backend, move |b| b.libvirt().unwrap().checkpoint_delete(&id)).await?;
+            Ok(Reply::text(format!("Checkpoint {name} was deleted. The VM itself has not changed.")))
+        }
+        CheckpointAction::List => unreachable!(),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkArgs {
+    vm: Option<String>,
+    on: bool,
+}
+
+pub async fn network(cx: &Context, args: NetworkArgs) -> Result<Reply> {
+    let vm = cx.vm(&args.vm)?;
+    if !args.on && vm.config.channel() == Channel::Ssh {
+        bail!("this VM is reached over its network, so it cannot be turned off");
+    }
+    let up = args.on;
+    on(&vm.backend, move |b| b.set_network(up)).await?;
+    Ok(Reply::text(if up {
+        "The network cable is plugged in."
+    } else {
+        "The network cable is pulled. This stays so after vm_save, until vm_network with on=true."
+    }))
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum PowerAction {
+    /// Ask the guest to shut down.
+    Shutdown,
+    /// Cut the power. Unsaved work is lost.
+    PowerOff,
+    /// Delete the saved state, so that the next start boots.
+    DiscardSavedState,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PowerArgs {
+    vm: Option<String>,
+    action: PowerAction,
+}
+
+pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
+    let vm = cx.any_vm(&args.vm)?;
+    let power = on(&vm.backend, |b| b.power()).await?;
+    if vm.state().holder.is_some() || power.is_on() {
+        vm.check_holder(&cx.session)?;
+    }
+    match args.action {
+        PowerAction::Shutdown => {
+            let _ = vm.usb_detach(None).await;
+            vm.shut_down(&cx.progress).await?;
+        }
+        PowerAction::PowerOff => {
+            let question = format!("Cut the power of the virtual machine {}? Unsaved work in it is lost.", vm.name);
+            cx.consent(&vm, Guarded::PowerOff, question).await?;
+            let _ = vm.usb_detach(None).await;
+            on(&vm.backend, |b| b.power_off()).await?;
+        }
+        PowerAction::DiscardSavedState => {
+            if power != (Power::Off { saved: true }) {
+                bail!("{} has no saved state: {power}", vm.name);
+            }
+            let question = format!(
+                "Delete the saved state of the virtual machine {}? Programs that are open in it are lost, and it boots next time.",
+                vm.name
+            );
+            cx.consent(&vm, Guarded::DiscardSavedState, question).await?;
+            on(&vm.backend, |b| b.discard_saved_state()).await?;
+            return Ok(Reply::text(format!("{} will boot at the next vm_start.", vm.name)));
+        }
+    }
+    vm.guest.disconnect().await;
+    let ours = vm.state().ours.is_some();
+    vm.forget_run();
+    if ours {
+        vm.after_save(&cx.session).await;
+    }
+    Ok(Reply::text(format!("{} is off, without a saved state. vm_start boots it.", vm.name)))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RebootArgs {
+    vm: Option<String>,
+}
+
+pub async fn reboot(cx: &Context, args: RebootArgs) -> Result<Reply> {
+    let vm = cx.vm(&args.vm)?;
+    let command = match vm.config.os {
+        Os::Windows => "shutdown.exe /r /t 1 /f",
+        _ => "systemctl reboot || reboot",
+    };
+    let mut script = crate::guest::Script::powershell(command);
+    if vm.config.os != Os::Windows {
+        script.shell = qemu_mcp_proto::Shell::Cmd;
+    }
+    // The answer may get lost, because the guest goes down.
+    let _ = tokio::time::timeout(Duration::from_secs(20), vm.guest.run(script, Duration::from_secs(15))).await;
+    cx.progress("Restarting the guest");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    vm.guest.disconnect().await;
+    {
+        let mut state = vm.state();
+        state.jobs.clear();
+        state.captures.clear();
+        state.pipes.clear();
+    }
+    let limit = vm.config.start_timeout(false);
+    let begin = Instant::now();
+    while !vm.guest.ready().await {
+        if begin.elapsed() > limit {
+            let reply =
+                Reply::failure(&hinted("the guest does not answer after the restart", "look at the screenshot"));
+            return screen::look(cx, &vm, reply).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let reply =
+        Reply::text(format!("The guest was restarted and is ready after {} s.", begin.elapsed().as_secs() + 12));
+    screen::look(cx, &vm, reply).await
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupArgs {
+    vm: Option<String>,
+}
+
+pub async fn setup(cx: &Context, args: SetupArgs) -> Result<Reply> {
+    let vm = cx.any_vm(&args.vm)?;
+    guest_setup::run(cx, &vm).await
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorArgs {
+    vm: Option<String>,
+}
+
+pub async fn doctor(cx: &Context, args: DoctorArgs) -> Result<Reply> {
+    let vm = cx.any_vm(&args.vm)?;
+    Ok(Reply::text(checks::run(&vm).await))
+}

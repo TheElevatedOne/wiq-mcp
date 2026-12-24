@@ -1,0 +1,10 @@
+[package]
+name = "qemu-mcp-guest"
+description = "Helper of qemu-mcp inside a Windows guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]

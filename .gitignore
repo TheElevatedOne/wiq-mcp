@@ -1,0 +1,8 @@
+/target/
+/dist/
+/.toolchain/
+/captures/
+# makepkg output
+/aur/*/src/
+/aur/*/pkg/
+/aur/*/*.tar.*
