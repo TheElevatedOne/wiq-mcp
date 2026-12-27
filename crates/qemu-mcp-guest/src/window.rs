@@ -44,8 +44,8 @@ fn number(hwnd: HWND) -> i64 {
 /// that or type into it, whatever its rights are.
 pub fn covered_by() -> Option<&'static str> {
     // SAFETY: the desktop is closed again. The other one belongs to this thread.
-    let is_ours = unsafe {
-        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
+    let (is_ours, front) = unsafe {
+        let is_ours = match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
             Ok(shown) => {
                 let own = GetThreadDesktop(GetCurrentThreadId()).map(desktop_name).unwrap_or_default();
                 let name = desktop_name(shown);
@@ -53,10 +53,11 @@ pub fn covered_by() -> Option<&'static str> {
                 name == own
             }
             Err(e) => e.code() != ERROR_ACCESS_DENIED.to_hresult(),
-        }
+        };
+        (is_ours, GetForegroundWindow())
     };
     // Windows can be told to show the prompt among the other windows, but it takes no input there.
-    if is_ours && !process_of(unsafe { GetForegroundWindow() }).eq_ignore_ascii_case(PROMPT) {
+    if is_ours && !process_of(front).eq_ignore_ascii_case(PROMPT) {
         return None;
     }
     let is_prompt = is_ours || is_running(PROMPT);
