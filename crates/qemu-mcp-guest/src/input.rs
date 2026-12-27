@@ -56,7 +56,7 @@ pub fn nudge() {
 pub fn type_text(call: &Call, text: &str, paste: bool) -> Answer {
     ui::before_typing();
     let differs = if paste {
-        through_the_clipboard(text)?
+        through_the_clipboard(call, text)?
     } else {
         type_out(call, text)?;
         ui::after_typing(text)
@@ -93,24 +93,27 @@ fn type_out(call: &Call, text: &str) -> Result<(), Fault> {
 }
 
 /// Fast, and no program loses any of it. The clipboard gets back what it held.
-fn through_the_clipboard(text: &str) -> Result<Option<String>, Fault> {
-    // SAFETY: the names are constants.
+fn through_the_clipboard(call: &Call, text: &str) -> Result<Option<String>, Fault> {
+    // SAFETY: the name is a constant.
     let private = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
     let mark = || (private, vec![0; 4]);
     let mut old = with_clipboard(|| Ok(held()))?;
-    put(&[(TEXT, units(text)), mark()])?;
+    if !old.is_empty() {
+        old.push(mark());
+    }
+    put(&[(TEXT, units(text)), mark()]).inspect_err(|_| drop(put(&old)))?;
     let begin = Instant::now();
     let (control, letter) = (press(VK_CONTROL), press(VK_V));
-    let is_sent = send(&[control[0], letter[0], letter[1], control[1]]);
+    // A program that has copied something and hangs may have taken all the time of the host.
+    let is_sent = !call.is_cancelled() && send(&[control[0], letter[0], letter[1], control[1]]);
     let differs = if is_sent { ui::after_typing(text) } else { None };
     // The program reads the clipboard when it gets round to the keys.
     std::thread::sleep(Duration::from_millis(300).saturating_sub(begin.elapsed()));
-    // Unless somebody has copied something else meanwhile.
-    if clipboard_text()?.is_some_and(|now| now == text.replace("\r\n", "\n")) {
-        if !old.is_empty() {
-            old.push(mark());
-        }
-        put(&old)?;
+    // Unless somebody has copied something else meanwhile. The text is typed, so a clipboard
+    // that cannot be given back is no failure.
+    let text = text.replace("\r\n", "\n");
+    if clipboard_text().is_ok_and(|now| now.as_ref() == Some(&text)) {
+        let _ = put(&old);
     }
     if is_sent { Ok(differs) } else { Err(refused()) }
 }
