@@ -211,7 +211,8 @@ enum GuestMcpAction {
 #[serde(deny_unknown_fields)]
 pub struct GuestMcpArgs {
     vm: Option<String>,
-    action: GuestMcpAction,
+    /// start if program is given, call if tool is given, else tools.
+    action: Option<GuestMcpAction>,
     /// Your name for the server.
     server: String,
     /// For start: the program in the guest.
@@ -229,13 +230,18 @@ pub struct GuestMcpArgs {
 
 pub async fn guest_mcp(cx: &Context, args: GuestMcpArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
-    if let GuestMcpAction::Start = args.action {
+    let action = args.action.unwrap_or(match (&args.program, &args.tool) {
+        (Some(_), _) => GuestMcpAction::Start,
+        (None, Some(_)) => GuestMcpAction::Call,
+        (None, None) => GuestMcpAction::Tools,
+    });
+    if let GuestMcpAction::Start = action {
         let Some(program) = args.program else { bail!("name the program of the server") };
         let pipe = Pipe::start(&vm, program, args.args, args.cwd).await?;
         vm.state().pipes.insert(args.server.clone(), pipe.clone());
         return tools_of(&args.server, &pipe).await;
     }
-    if let GuestMcpAction::Stop = args.action {
+    if let GuestMcpAction::Stop = action {
         let stopped = vm.state().pipes.remove(&args.server).is_some();
         return Ok(Reply::text(if stopped { "Stopped." } else { "This server was not running." }));
     }
@@ -243,7 +249,7 @@ pub async fn guest_mcp(cx: &Context, args: GuestMcpArgs) -> Result<Reply> {
     let Some(pipe) = pipe else {
         return Err(hinted(format!("no server \"{}\" is running", args.server), "call guest_mcp with action=start"));
     };
-    if let GuestMcpAction::Tools = args.action {
+    if let GuestMcpAction::Tools = action {
         return tools_of(&args.server, &pipe).await;
     }
     let Some(tool) = args.tool else { bail!("name the tool") };
@@ -279,7 +285,7 @@ async fn tools_of(server: &str, pipe: &Pipe) -> Result<Reply> {
             format!(
                 "{}: {}\n  arguments: {arguments}",
                 t["name"].as_str().unwrap_or("?"),
-                crate::guest::tail(text, 500)
+                crate::reply::head(text, 500)
             )
         })
         .collect();
@@ -289,10 +295,9 @@ async fn tools_of(server: &str, pipe: &Pipe) -> Result<Reply> {
 
 // -------------------------------------------------------------------- DevTools
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum DevtoolsAction {
-    #[default]
     Pages,
     /// Run JavaScript and return its value. Promises are awaited.
     Eval,
@@ -304,8 +309,8 @@ pub struct DevtoolsArgs {
     vm: Option<String>,
     /// The devtools_port given to launch.
     port: u16,
-    #[serde(default)]
-    action: DevtoolsAction,
+    /// eval if script is given, else pages.
+    action: Option<DevtoolsAction>,
     /// Part of the title or URL of the page. The first page without it.
     page: Option<String>,
     /// JavaScript for eval, such as document.querySelector('#save').click()
@@ -320,7 +325,9 @@ pub async fn devtools(cx: &Context, args: DevtoolsArgs) -> Result<Reply> {
     })?;
     let pages: Vec<&Value> = pages.iter().filter(|p| p["webSocketDebuggerUrl"].is_string()).collect();
     let text = |page: &Value, key: &str| page[key].as_str().unwrap_or_default().to_owned();
-    if let DevtoolsAction::Pages = args.action {
+    let action =
+        args.action.unwrap_or(if args.script.is_some() { DevtoolsAction::Eval } else { DevtoolsAction::Pages });
+    if let DevtoolsAction::Pages = action {
         let lines: Vec<String> = pages
             .iter()
             .map(|p| format!("{}  \"{}\"  {}", text(p, "type"), text(p, "title"), text(p, "url")))
@@ -375,11 +382,42 @@ async fn http_json<T: serde::de::DeserializeOwned>(port: u16, path: &str) -> Res
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await?;
+        // Chromium leaves the connection open although it was asked to close it.
         let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).await?;
+        while !is_whole(&answer) && stream.read_buf(&mut answer).await? > 0 {}
         Ok::<_, anyhow::Error>(answer)
     };
     let answer = tokio::time::timeout(Duration::from_secs(10), answer).await.context("no answer")??;
-    let split = answer.windows(4).position(|w| w == b"\r\n\r\n").context("no answer")?;
-    Ok(serde_json::from_slice(&answer[split + 4..])?)
+    let (_, body) = head_and_body(&answer).context("no answer")?;
+    Ok(serde_json::from_slice(body)?)
+}
+
+fn head_and_body(answer: &[u8]) -> Option<(&[u8], &[u8])> {
+    let split = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+    Some((&answer[..split], &answer[split + 4..]))
+}
+
+/// Whether as much has arrived as the HTTP answer promises.
+fn is_whole(answer: &[u8]) -> bool {
+    let Some((head, body)) = head_and_body(answer) else { return false };
+    let length = String::from_utf8_lossy(head).lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+    });
+    length.is_some_and(|length| body.len() >= length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_http_answer_ends_where_its_length_says() {
+        assert!(!is_whole(b""));
+        assert!(!is_whole(b"HTTP/1.1 200 OK\r\nContent-Length:4\r\n"));
+        assert!(!is_whole(b"HTTP/1.1 200 OK\r\nContent-Length:4\r\n\r\n[1"));
+        assert!(is_whole(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n[12]"));
+        // Without a length only the end of the connection tells.
+        assert!(!is_whole(b"HTTP/1.1 200 OK\r\n\r\n[12]"));
+    }
 }

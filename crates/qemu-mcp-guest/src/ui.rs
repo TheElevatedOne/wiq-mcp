@@ -376,7 +376,7 @@ pub fn act(reference: String, act: UiAct, text: Option<String>) -> Answer {
         };
         let now = || element.build_updated_cache(&worker.request);
         now().map_err(explain)?;
-        if act == UiAct::Focus {
+        if matches!(act, UiAct::Focus | UiAct::Show) {
             // A control in a window behind others would not get what is typed.
             window::bring_to_front(*window);
         }
@@ -425,6 +425,13 @@ fn perform(element: &UIElement, act: UiAct, text: Option<&str>) -> Result<(), Fa
         UiAct::Expand => element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| cannot("expand"))?.expand(),
         UiAct::Collapse => element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| cannot("collapse"))?.collapse(),
         UiAct::Focus => element.set_focus(),
+        UiAct::Show => {
+            if let Ok(pattern) = element.get_pattern::<UIScrollItemPattern>() {
+                // Some controls promise it and cannot. The click will tell.
+                let _ = pattern.scroll_into_view();
+            }
+            Ok(())
+        }
         UiAct::ScrollIntoView => {
             element.get_pattern::<UIScrollItemPattern>().map_err(|_| cannot("be scrolled to"))?.scroll_into_view()
         }

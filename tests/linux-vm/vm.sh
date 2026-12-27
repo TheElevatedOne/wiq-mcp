@@ -4,6 +4,7 @@
 # they meet neither the user's VMs nor the user's qemu-mcp.
 #
 #   tests/linux-vm/vm.sh build            download Alpine, set it up, define both VMs
+#   tests/linux-vm/vm.sh reset            define both VMs anew, with fresh disks
 #   tests/linux-vm/vm.sh test [FILTER]    run the tests that need them
 #   tests/linux-vm/vm.sh do COMMAND ...   run something in the environment of the tests
 #   tests/linux-vm/vm.sh clean            remove everything but the download
@@ -22,7 +23,7 @@ state=${CARGO_TARGET_DIR:-$root/target}/linux-vm
 # Paths of sockets may have 107 bytes at most, so everything is reached through a short link.
 short=${XDG_RUNTIME_DIR:-/tmp}/qmt-$(printf %s "$state" | cksum | cut -c1-6)
 
-mkdir -p "$state"/{download,run,config,cache,data,state}
+mkdir -p "$state"/{download,iso,run,config,cache,data,state}
 chmod 700 "$state/run"
 ln -sfnT "$state" "$short"
 
@@ -50,14 +51,14 @@ make_base() {
     build_helper
 
     printf 'instance-id: qemu-mcp-test\nlocal-hostname: qemu-mcp-test\n' > "$state/meta-data"
-    xorriso -as mkisofs -quiet -V cidata -J -R -graft-points -o "$state/seed.iso" "user-data=$here/provision.sh" \
+    xorriso -as mkisofs -quiet -V cidata -J -R -graft-points -o "$state/iso/seed.iso" "user-data=$here/provision.sh" \
         "meta-data=$state/meta-data" "helper=$state/helper" "key.pub=$state/key.pub"
     cp --reflink=auto "$image" "$state/base.part"
     qemu-img resize -q "$state/base.part" 3G
     rm -f "$state/build.log"
     timeout 600 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 512 -display none -no-reboot \
         -drive "file=$state/base.part,if=virtio,format=qcow2,discard=unmap" \
-        -drive "file=$state/seed.iso,if=virtio,format=raw,readonly=on" \
+        -drive "file=$state/iso/seed.iso,if=virtio,format=raw,readonly=on" \
         -nic user,model=virtio-net-pci -serial "file:$state/build.log"
     if ! grep -q '^The test VM is ready' "$state/build.log"; then
         echo "The VM could not be set up. Look at $state/build.log" >&2
@@ -79,6 +80,7 @@ define() {
     fi
     remove "$name"
     cp --reflink=auto "$state/base.qcow2" "$state/$name.qcow2"
+    cp "$state/iso/seed.iso" "$state/$name-ro.img"
     sed -e "s|@OS@|$os|; s|@SMM@|$smm|; s|@NAME@|$name|g; s|@DIR@|$short|g; s|@DISK@|$disk|; s|@BUS@|$bus|" \
         -e "s|@CARD@|$card|; s|@PORT@|$port|" "$here/domain.xml" > "$state/$name.xml"
     virsh define "$state/$name.xml"
@@ -88,7 +90,7 @@ define() {
 remove() {
     virsh destroy "$1" 2> /dev/null || true
     virsh undefine "$1" --managed-save --snapshots-metadata --nvram 2> /dev/null || true
-    rm -f "$state/$1".*
+    rm -f "$state/$1"[.-]*
 }
 
 write_config() {
@@ -129,6 +131,7 @@ case ${1:-} in
         write_config
         for name in "${VMS[@]}"; do define "$name"; done
         ;;
+    reset) for name in "${VMS[@]}"; do define "$name"; done ;;
     test)
         in_test_env cargo test --locked --manifest-path "$root/Cargo.toml" -p qemu-mcp-core --test linux_vm -- \
             --ignored --test-threads=1 --nocapture "${@:2}"

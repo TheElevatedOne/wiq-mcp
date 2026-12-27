@@ -116,7 +116,7 @@ pub async fn look(cx: &Context, vm: &Vm, reply: Reply) -> Result<Reply> {
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum MouseAction {
+pub enum MouseAction {
     Click,
     Double,
     Right,
@@ -188,6 +188,27 @@ pub async fn mouse(cx: &Context, args: MouseArgs) -> Result<Reply> {
     let place = end.map_or(String::new(), |(x, y)| format!(" to {x},{y}"));
     let done = format!("{:?} at {},{}{place} (screen pixels).", args.action, from.0, from.1);
     if args.look { look(cx, &vm, Reply::text(done)).await } else { Ok(Reply::text(done)) }
+}
+
+/// A click at a place of the screen.
+pub async fn click(vm: &Arc<Vm>, action: MouseAction, x: i32, y: i32) -> Result<()> {
+    let screen = grab(vm).await?.dimensions();
+    if x < 0 || y < 0 || x >= screen.0 as i32 || y >= screen.1 as i32 {
+        bail!("{x},{y} is outside of the screen");
+    }
+    let args = MouseArgs {
+        vm: None,
+        action,
+        x: x.into(),
+        y: y.into(),
+        to_x: None,
+        to_y: None,
+        amount: None,
+        hold: None,
+        screen_pixels: true,
+        look: false,
+    };
+    move_mouse(vm, &args, (x, y), None, screen).await
 }
 
 async fn move_mouse(

@@ -293,8 +293,14 @@ impl Config {
         {
             bail!("default_vm = \"{name}\", but there is no [vm.{name}]");
         }
+        config.defaults.check().context("[defaults]")?;
+        let mut machines: BTreeMap<String, &str> = BTreeMap::new();
         for (name, vm) in &config.vm {
-            vm.check().with_context(|| format!("[vm.{name}]"))?;
+            vm.check(name).with_context(|| format!("[vm.{name}]"))?;
+            // Two owners of one VM would know nothing of each other.
+            if let Some(other) = machines.insert(vm.machine(name), name) {
+                bail!("[vm.{other}] and [vm.{name}] are the same virtual machine");
+            }
         }
         Ok(config)
     }
@@ -317,8 +323,36 @@ impl Config {
     }
 }
 
-impl VmConfig {
+impl Defaults {
     fn check(&self) -> Result<()> {
+        if !(0.0..=1e6).contains(&self.min_free_ram_gb) {
+            bail!("min_free_ram_gb = {} is not an amount of RAM", self.min_free_ram_gb);
+        }
+        if self.max_text < 1000 {
+            bail!("max_text = {} is too small for an answer. The least is 1000", self.max_text);
+        }
+        Ok(())
+    }
+}
+
+impl VmConfig {
+    /// What the backend works on.
+    fn machine(&self, name: &str) -> String {
+        match self.backend {
+            BackendKind::Libvirt => format!("{} {}", self.uri(), self.domain.as_deref().unwrap_or(name)),
+            BackendKind::Qmp => self.socket.clone().unwrap_or_default(),
+        }
+    }
+
+    pub fn uri(&self) -> &str {
+        self.uri.as_deref().unwrap_or("qemu:///system")
+    }
+
+    fn check(&self, name: &str) -> Result<()> {
+        // Files are named after the VM.
+        if name.is_empty() || name.starts_with('.') || name.contains(|c: char| c == '/' || c.is_control()) {
+            bail!("a VM cannot have this name. Use `domain` for the name that libvirt knows");
+        }
         if self.backend == BackendKind::Qmp && self.socket.is_none() {
             bail!("backend = \"qmp\" needs `socket`");
         }
@@ -434,6 +468,14 @@ mod tests {
     #[test]
     fn mistakes_are_named() {
         let error = |text| format!("{:#}", Config::parse(text).unwrap_err());
+        assert!(error("[defaults]\nmin_free_ram_gb = -1").contains("min_free_ram_gb = -1"));
+        assert!(error("[defaults]\nmin_free_ram_gb = nan").contains("min_free_ram_gb"));
+        assert!(error("[defaults]\nmax_text = 0").contains("max_text = 0"));
+        assert!(error("[vm.\"../a\"]").contains("this name"));
+        assert!(error("[vm.a]\n[vm.b]\ndomain = \"a\"").contains("[vm.a] and [vm.b] are the same"));
+        assert!(Config::parse("[vm.a]\n[vm.b]\ndomain = \"a\"\nuri = \"qemu:///session\"").is_ok());
+        // With the place.
+        assert!(error("[vm.a]\n\n[vm.a.lifecycle]\nstop = \"sleep\"").contains("line 4"));
         assert!(error("default_vm = \"a\"").contains("[vm.a]"));
         assert!(error("[vm.a]\nbackend = \"qmp\"").contains("socket"));
         assert!(error("[vm.a]\nosx = 1").contains("osx"));

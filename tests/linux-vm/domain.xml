@@ -17,13 +17,13 @@
     </disk>
     <disk type='file' device='cdrom'>
       <driver name='qemu' type='raw'/>
-      <source file='@DIR@/seed.iso'/>
+      <source file='@DIR@/iso/seed.iso'/>
       <target dev='sdb' bus='sata'/>
       <readonly/>
     </disk>
     <disk type='file' device='disk'>
       <driver name='qemu' type='raw'/>
-      <source file='@DIR@/seed.iso'/>
+      <source file='@DIR@/@NAME@-ro.img'/>
       <target dev='vdc' bus='virtio'/>
       <readonly/>
     </disk>

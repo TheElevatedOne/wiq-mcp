@@ -247,6 +247,8 @@ pub enum UiAct {
     Collapse,
     Focus,
     ScrollIntoView,
+    /// Brings its window to the front and the control into view, for a click with the mouse.
+    Show,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,10 +1,15 @@
 //! The host side against a real QEMU. `tests/linux-vm/vm.sh build` makes the two small VMs
 //! that this needs, `tests/linux-vm/vm.sh test` runs it.
 
+mod agent;
 mod channel;
+mod checkpoint;
 mod input;
+mod power;
 mod screen;
+mod ssh;
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,6 +19,7 @@ use qemu_mcp_core::backend::{self, Power, on};
 use qemu_mcp_core::config::Config;
 use qemu_mcp_core::guest::Guest;
 use qemu_mcp_core::guest::agent::Agent;
+use qemu_mcp_proto::FileEntry;
 
 /// Folder of the fixture.
 fn dir() -> PathBuf {
@@ -52,11 +58,52 @@ async fn wait_for(what: &str, limit: Duration, is_so: impl AsyncFn() -> bool) ->
 /// A shell command through the guest agent, the way in that does not depend on the helper.
 async fn sh(guest: &Guest, command: &str) -> Result<String> {
     let args = ["-c".to_owned(), command.to_owned()];
-    Agent(guest.backend.clone())
-        .exec("/bin/sh", &args, Some(Duration::from_secs(120)))
-        .await?
-        .ok(command)
-        .with_context(|| format!("in the guest: {command}"))
+    let agent = Agent(guest.backend.clone());
+    let output = tokio::time::timeout(Duration::from_secs(120), agent.exec("/bin/sh", &args)).await;
+    output.context("no end after two minutes")??.ok(command).with_context(|| format!("in the guest: {command}"))
+}
+
+/// Bytes that nobody can guess or compress.
+fn noise(size: usize) -> Vec<u8> {
+    let mut bytes = vec![0; size];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).expect("random bytes");
+    bytes
+}
+
+/// The first `max` bytes of a file in the guest, or all of it.
+async fn read(guest: &Guest, path: &str, max: Option<u64>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let keep = |part: &[u8]| {
+        bytes.extend_from_slice(part);
+        Ok(())
+    };
+    guest.read_file(path, max, keep).await?;
+    Ok(bytes)
+}
+
+/// Files of all sizes, missing ones and lists, for every way into a guest.
+async fn files_go_there_and_back(guest: &Guest) -> Result<()> {
+    let file = "/var/tmp/it's from the host";
+    for bytes in [noise(20_000_000), noise(1), Vec::new()] {
+        let begin = Instant::now();
+        let sent = guest.write_file(file, bytes.as_slice()).await?;
+        let there = begin.elapsed();
+        assert!(read(guest, file, None).await? == bytes, "{} bytes", bytes.len());
+        println!("{} bytes: {there:?} there, {:?} back", bytes.len(), begin.elapsed() - there);
+        assert_eq!(sent.size, bytes.len() as u64);
+        assert!(sh(guest, &format!("sha256sum \"{file}\"")).await?.starts_with(&sent.sha256));
+    }
+    guest.write_file(file, noise(3_000_000).as_slice()).await?;
+    assert_eq!(read(guest, file, Some(1000)).await?.len(), 1000);
+    println!("{:#}", read(guest, "/no/such/file", None).await.unwrap_err());
+    println!("{:#}", guest.write_file("/etc/passwd/x", noise(3_000_000).as_slice()).await.unwrap_err());
+
+    let names = |found: Vec<FileEntry>| found.into_iter().map(|f| f.path).collect::<Vec<_>>();
+    assert_eq!(names(guest.list("/var/tmp", Some("it's*"), false, 10).await?), [file]);
+    assert_eq!(names(guest.list("/etc", None, true, 7).await?).len(), 7);
+    println!("{:#}", guest.list("/no/such/folder", None, false, 10).await.map(names).unwrap_err());
+    sh(guest, &format!("rm \"{file}\"")).await?;
+    Ok(())
 }
 
 /// Median, slowest 1 % and slowest, in milliseconds.
