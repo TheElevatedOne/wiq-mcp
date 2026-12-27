@@ -65,6 +65,9 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu -p wiq-mcp-guest
 ```
 
+`cargo test` needs no virtual machine. `make guest-test` runs the helper under Wine, and `tests/linux-vm/vm.sh` builds two
+small Alpine Linux VMs in a libvirt session of their own and tests against them.
+
 ## Quick start
 
 1. Write the config. A VM needs only its section, named like the libvirt domain:
