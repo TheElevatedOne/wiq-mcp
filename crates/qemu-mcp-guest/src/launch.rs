@@ -58,12 +58,14 @@ pub fn launch(call: &Call, what: What, limited: bool, window_wait_ms: u64) -> An
         // Many programs show their window from a second process. And before a program starts,
         // Windows may show a window with a question.
         let any = begin.elapsed() > Duration::from_millis(1500);
-        found = window::list()
-            .into_iter()
-            .filter(|w| !before.contains(&w.hwnd))
-            .find(|w| any || (now.pid != 0 && w.pid == now.pid));
+        let mut new: Vec<Window> = window::list().into_iter().filter(|w| !before.contains(&w.hwnd)).collect();
+        new.sort_by_key(|w| w.pid != now.pid);
+        found = new.into_iter().next().filter(|w| any || w.pid == now.pid);
+        // One that has failed starts no second one. One that has not may have done so, and
+        // apps from the store are slow.
+        let grace = Duration::from_secs(if now.exit_code.unwrap_or(0) == 0 { 8 } else { 2 });
         let is_over = begin.elapsed() >= patience && (has_started || begin.elapsed() > Duration::from_secs(20));
-        if found.is_some() || is_over || ended.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
+        if found.is_some() || is_over || ended.is_some_and(|at| at.elapsed() > grace) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
