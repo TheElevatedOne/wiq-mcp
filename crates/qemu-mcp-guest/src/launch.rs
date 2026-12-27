@@ -27,7 +27,7 @@ pub struct What {
 }
 
 pub fn launch(call: &Call, what: What, limited: bool, window_wait_ms: u64) -> Answer {
-    let watch = Watch::new(&what.program);
+    let watch = Watch::new(&what);
     let folder = new_folder().map_err(fault)?;
     let What { program, args, cwd, env } = what;
     let request = Request { program, args, cwd, env, how: How::Visible { watch_ms: window_wait_ms + 5000 } };
@@ -102,17 +102,20 @@ fn follow(
 struct Watch {
     before: HashMap<i64, Window>,
     front: Option<i64>,
-    /// The name of a document, which programs show in their title.
-    name: String,
+    /// What may be the name of a document, which programs show in their title.
+    names: Vec<String>,
     /// An older window that has changed, and since when it looks like that.
     changed: Option<(i64, String, Instant)>,
 }
 
 impl Watch {
-    fn new(program: &str) -> Self {
-        let name = program.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+    fn new(what: &What) -> Self {
         let before = window::list().into_iter().map(|w| (w.hwnd, w)).collect();
-        Self { before, front: window::front(), name, changed: None }
+        let file_name = |path: &String| path.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+        let names = [&what.program].into_iter().chain(&what.args).map(file_name);
+        // Short ones are in the titles of other windows as well.
+        let names = names.filter(|name| name.len() > 4).collect();
+        Self { before, front: window::front(), names, changed: None }
     }
 
     fn new_window(&self, pid: u32, any: bool) -> Option<Window> {
@@ -128,7 +131,8 @@ impl Watch {
             let before = self.before.get(&w.hwnd)?;
             let is_its_own = w.process.eq_ignore_ascii_case(program);
             let has_new_title = handed_over && w.title != before.title;
-            let has_name = handed_over && self.name.len() > 4 && w.title.to_lowercase().contains(&self.name);
+            let title = w.title.to_lowercase();
+            let has_name = handed_over && self.names.iter().any(|name| title.contains(name));
             let has_come = w.focused && Some(w.hwnd) != self.front && (handed_over || is_its_own);
             // The surest one first. Other programs change their titles by themselves.
             let signs = [has_new_title && (has_name || w.focused), has_come, has_name, has_new_title && is_its_own];
