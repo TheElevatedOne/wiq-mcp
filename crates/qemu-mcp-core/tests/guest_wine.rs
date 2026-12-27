@@ -692,7 +692,7 @@ async fn state(desk: &Desk) -> Result<()> {
     let begin = Instant::now();
     let (bytes, count) = bytes_of(&helper, op).await?;
     let mut text = String::new();
-    flate2::read::GzDecoder::new(bytes.as_slice()).read_to_string(&mut text)?;
+    flate2::read::MultiGzDecoder::new(bytes.as_slice()).read_to_string(&mut text)?;
     let lines: Vec<StateLine> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
     println!("  {} lines, {} bytes after {:?}", lines.len(), bytes.len(), begin.elapsed());
     ensure!(count.as_u64() == Some(lines.len() as u64));

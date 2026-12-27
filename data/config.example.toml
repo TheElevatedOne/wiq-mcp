@@ -66,7 +66,7 @@ os = "other"
 
 # ---------------------------------------------------------------- hooks
 
-[hooks]                          # shell commands, run in the folder of the session
+[hooks]                          # shell commands, run in the folder of the session for at most 60 s
 # before_start = "my-ram-broker claim 8G"   # if it fails, the VM is not started
 # after_start = "my-ram-broker claim 1G"    # as soon as the VM runs, because its RAM is in use by then
 # renew = "my-ram-broker claim 1G"          # every renew_minutes while the VM is in use
