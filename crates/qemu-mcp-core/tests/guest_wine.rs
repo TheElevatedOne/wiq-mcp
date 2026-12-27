@@ -133,6 +133,20 @@ impl Desk {
         Ok(self.wine(&helper_path()).spawn()?)
     }
 
+    /// On this side of Wine.
+    fn helper_pid(&self) -> Result<u32> {
+        let prefix = format!("WINEPREFIX={}", self.root.join("prefix").display());
+        for entry in std::fs::read_dir("/proc")?.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
+            let read = |name: &str| std::fs::read(entry.path().join(name)).unwrap_or_default();
+            let is_helper = read("cmdline").split(|b| *b == 0).next().is_some_and(|p| p.ends_with(b"guest.exe"));
+            if is_helper && read("environ").split(|b| *b == 0).any(|v| v == prefix.as_bytes()) {
+                return Ok(pid);
+            }
+        }
+        bail!("the helper does not run")
+    }
+
     /// What `open_channel` of a backend gives.
     fn channel(&self) -> Result<TcpStream> {
         let stream = TcpStream::connect(("127.0.0.1", self.port))?;
@@ -374,12 +388,25 @@ async fn jobs(desk: &Desk) -> Result<()> {
             println!("  limited {limited}: {}", error(start(&helper, command).await)?);
         }
     }
-    // A name without its ending, as in `npx` for npx.cmd.
+    // A name without its ending: npx is a script for other systems, and npx.cmd that for Windows.
+    std::fs::write(desk.disk(r"C:\windows\tool"), "#!/bin/sh\n")?;
     std::fs::write(desk.disk(r"C:\windows\tool.cmd"), "@echo tool %1\r\n")?;
-    let mut command = program(&["a b"]);
-    command.command = "tool".into();
-    let tool = run(&helper, command).await?;
-    ensure!(tool.0 == 0 && tool.1.starts_with("tool"), "{tool:?}");
+    std::fs::create_dir_all(desk.disk(r"C:\test\here\bin"))?;
+    std::fs::copy(desk.disk(PROGRAM), desk.disk(r"C:\test\here\bin\local.exe"))?;
+    for limited in [false, true] {
+        let mut command = program(&["a b"]);
+        (command.command, command.limited) = ("tool".into(), limited);
+        let tool = run(&helper, command).await?;
+        ensure!(tool.0 == 0 && tool.1.starts_with("tool"), "{tool:?}");
+        // From the folder of the command, like a shell does it.
+        for (folder, name) in [(r"C:\test\here", r".\bin\local"), (r"C:\test\here\bin", "local.exe")] {
+            let mut command = program(&["exit", "3"]);
+            (command.command, command.limited, command.cwd) = (name.into(), limited, Some(folder.into()));
+            ensure!(run(&helper, command).await?.0 == 3, "{name}");
+        }
+        let (_, text) = run(&helper, Command2 { limited, ..program(&["args"]) }).await?;
+        ensure!(text.starts_with(r"cwd=C:\users\"), "without a folder: {text}");
+    }
 
     let count = 30_000_000;
     let job = start(&helper, program(&["flood", &count.to_string()])).await?.job;
@@ -719,6 +746,121 @@ async fn many_at_once(desk: &Desk) -> Result<()> {
     Ok(())
 }
 
+/// Big transfers must not hold up small questions.
+async fn mixed(desk: &Desk) -> Result<()> {
+    let helper = desk.connect().await?;
+    let big = r"C:\test\mixed";
+    let bytes = vec![7; 100_000_000];
+    write(&helper, big, &bytes).await?;
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let serving = start(&helper, program(&["serve", &port.to_string()])).await?.job;
+    until("the server", 10, || Ok(TcpStream::connect(("127.0.0.1", port)).ok()))?;
+    let mut transfers = tokio::task::JoinSet::new();
+    for i in 0..4 {
+        let helper = helper.clone();
+        transfers.spawn(async move {
+            match i {
+                0 | 1 => read(&helper, big).await.map(|b| b.len()),
+                2 => write(&helper, r"C:\test\mixed.copy", &vec![8; 100_000_000]).await.map(|()| 0),
+                _ => {
+                    let mut exchange = helper.open(Op::TcpOpen { port }).await?;
+                    exchange.send(&vec![9; 100_000_000]).await?;
+                    exchange.finish_sending().await?;
+                    let mut size = 0;
+                    while let Event::Bytes(bytes) = exchange.next().await? {
+                        size += bytes.len();
+                    }
+                    Ok(size)
+                }
+            }
+        });
+    }
+    let (mut slowest, mut count) = (Duration::ZERO, 0u32);
+    let begin = Instant::now();
+    while transfers.len() > 0 {
+        let asked = Instant::now();
+        let _: Info = helper.ask(Op::Info).await?;
+        slowest = slowest.max(asked.elapsed());
+        count += 1;
+        while let Some(done) = transfers.try_join_next() {
+            println!("  a transfer of {} bytes is done after {:?}", done??, begin.elapsed());
+        }
+    }
+    println!("  {count} questions meanwhile, {:?} on average, {slowest:?} at most", begin.elapsed() / count);
+    ensure!(slowest < Duration::from_secs(3), "a question had to wait too long");
+    helper.ask::<()>(Op::JobKill { job: serving }).await
+}
+
+/// A host that takes its time must still get everything.
+async fn slow_host(desk: &Desk) -> Result<()> {
+    struct Slow(TcpStream, u32);
+    impl Read for Slow {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.1 += 1;
+            // Longer than the helper would wait for a host that is not there.
+            std::thread::sleep(Duration::from_millis(if self.1 == 10 { 4000 } else { 3 }));
+            let most = buffer.len().min(20_000);
+            self.0.read(&mut buffer[..most])
+        }
+    }
+    let stream = desk.channel()?;
+    let (writer, closing) = (stream.try_clone()?, stream.try_clone()?);
+    let close = Box::new(move || drop(closing.shutdown(Shutdown::Both)));
+    let io = ChannelIo { reader: Box::new(Slow(stream, 0)), writer: Box::new(writer), close };
+    let helper = Helper::connect(io, Duration::from_secs(15)).await?;
+    let bytes: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    write(&helper, r"C:\test\slow", &bytes).await?;
+    ensure!(read(&helper, r"C:\test\slow").await? == bytes, "it differs");
+    Ok(())
+}
+
+/// Memory and threads of the helper after many requests.
+async fn soak(desk: &Desk) -> Result<()> {
+    let size = || -> Result<(u64, u64)> {
+        let pid = desk.helper_pid()?;
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let number = |name: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(name));
+            line.and_then(|l| l.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+        };
+        Ok((number("RssAnon:"), number("Threads:")))
+    };
+    let rounds: u32 = std::env::var("QEMU_MCP_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let mut first = None;
+    for round in 0..rounds {
+        for _ in 0..20 {
+            let helper = desk.connect().await?;
+            let mut tasks = tokio::task::JoinSet::new();
+            for i in 0..12u32 {
+                let helper = helper.clone();
+                tasks.spawn(async move {
+                    let path = format!(r"C:\test\soak\{i}");
+                    match i % 6 {
+                        0 => write(&helper, &path, &vec![i as u8; 300_000]).await,
+                        1 => helper.ask::<()>(Op::ClipboardSet { text: "text ä".into() }).await,
+                        2 => windows(&helper).await.map(drop),
+                        3 => list(&helper, r"C:\windows\system32", Some("*.exe"), false).await.map(drop),
+                        4 => run(&helper, program(&["exit", "0"])).await.map(drop),
+                        // Is still at work when the host leaves.
+                        _ => {
+                            let op = Op::State { folders: vec![r"C:\windows".into()], registry: Vec::new() };
+                            helper.open(op).await?.next().await.map(drop)
+                        }
+                    }
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                result??;
+            }
+        }
+        let (memory, threads) = size()?;
+        println!("  round {round}: {memory} KB of memory, {threads} threads");
+        let (before, _) = *first.get_or_insert((memory, threads));
+        ensure!(memory < before + 40_000 && threads < 60, "the helper grows");
+    }
+    Ok(())
+}
+
 async fn cancelling(desk: &Desk) -> Result<()> {
     let helper = desk.connect().await?;
     write(&helper, r"C:\test\cancel\big", &vec![1; 40_000_000]).await?;
@@ -859,6 +1001,9 @@ async fn the_helper_under_wine() {
     check!(state);
     check!(tunnels);
     check!(many_at_once);
+    check!(mixed);
+    check!(slow_host);
+    check!(soak);
     check!(cancelling);
     check!(reconnecting);
     if only.is_empty() || only.split(',').any(|n| n == "port") {
