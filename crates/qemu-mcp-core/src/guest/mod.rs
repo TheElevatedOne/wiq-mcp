@@ -186,7 +186,8 @@ impl Guest {
         match self.config.channel() {
             Channel::Ssh => {
                 let now = chrono::Utc::now().timestamp();
-                self.ssh().output(&format!("sudo -n date -s @{now}")).await?.ok("setting the clock").map(drop)
+                let line = format!("[ \"$(id -u)\" = 0 ] || s='sudo -n'; $s date -s @{now}");
+                self.ssh().output(&line).await?.ok("setting the clock").map(drop)
             }
             Channel::None => bail!("there is no way into the guest"),
             _ => self.agent().set_clock().await,
@@ -215,17 +216,24 @@ impl Guest {
         if by_agent {
             let agent = self.agent();
             if !agent.ping().await {
-                return Err(hinted(
-                    "the QEMU guest agent does not answer, and only it can run commands as SYSTEM",
-                    "run it as admin, or let the user repeat `qemu-mcp setup <vm>`",
-                ));
+                return Err(match windows {
+                    true => hinted(
+                        "the QEMU guest agent does not answer, and only it can run commands as SYSTEM",
+                        "run it as admin. `Restart-Service QEMU-GA`, also as admin, brings back an agent that hangs; if there \
+                         is none, the user has to repeat `qemu-mcp setup <vm>`",
+                    ),
+                    false => hinted(
+                        "the QEMU guest agent does not answer",
+                        "take a screenshot to see whether the guest has started. It needs the package qemu-guest-agent",
+                    ),
+                });
             }
             let user = self.config.guest.user.clone();
             return Ok(local(async move { by_agent_run(agent, script, windows, user).await }));
         }
         if self.config.channel() == Channel::Ssh {
             let mut command = self.ssh().command().await?;
-            command.arg(posix_line(&script));
+            command.arg(ssh::on_a_leash(&posix_line(&script))).stdin(std::process::Stdio::piped());
             return Ok(stream(command));
         }
         let info: JobInfo = self
@@ -269,12 +277,17 @@ impl Guest {
             Remote::Local { state, .. } => {
                 let mut state = state.clone();
                 let done = |s: &LocalJob| s.code.is_some() || s.error.is_some();
-                let _ = tokio::time::timeout(wait, state.wait_for(done)).await;
+                // The task ends without a result when it is stopped.
+                let stopped = matches!(tokio::time::timeout(wait, state.wait_for(done)).await, Ok(Err(_)));
                 let now = state.borrow();
                 if let Some(error) = &now.error {
                     bail!("{error}");
                 }
-                Ok(JobState { running: now.code.is_none(), code: now.code, output_bytes: now.output.len() as u64 })
+                Ok(JobState {
+                    running: now.code.is_none() && !stopped,
+                    code: now.code,
+                    output_bytes: now.output.len() as u64,
+                })
             }
         }
     }
@@ -375,7 +388,7 @@ impl Guest {
                 Ok(FileDone { size, sha256 })
             }
             Channel::Agent => {
-                self.agent().read(path, take).await?;
+                self.agent().read(path, max, take).await?;
                 Ok(FileDone { size, sha256: hex(&hash.finalize()) })
             }
             Channel::Ssh => {
@@ -453,9 +466,10 @@ impl Guest {
                 let mut stdin = child.stdin.take().context("no input")?;
                 let mut buffer = vec![0; 256 * 1024];
                 loop {
-                    match fill(&mut buffer)? {
-                        0 => break,
-                        n => stdin.write_all(&buffer[..n]).await?,
+                    let n = fill(&mut buffer)?;
+                    // If the other side has given up, it says why.
+                    if n == 0 || stdin.write_all(&buffer[..n]).await.is_err() {
+                        break;
                     }
                 }
                 drop(stdin);
@@ -479,9 +493,11 @@ impl Guest {
         }
         let depth = if recursive { "" } else { "-maxdepth 1" };
         let name = pattern.map(|p| format!("-name {}", ssh::quote(p))).unwrap_or_default();
+        // The exit code is that of `head`, so ask before whether it can work at all.
         let find = format!(
-            "find {} -mindepth 1 {depth} {name} -printf '%y\\t%s\\t%T@\\t%p\\n' 2>/dev/null | head -n {max}",
-            ssh::quote(path)
+            "find {path} -maxdepth 0 -printf '' && \
+             find {path} -mindepth 1 {depth} {name} -printf '%y\\t%s\\t%T@\\t%p\\n' 2>/dev/null | head -n {max}",
+            path = ssh::quote(path)
         );
         let script = Script { text: find, args: Vec::new(), shell: Shell::Cmd, run_as: RunAs::Admin, cwd: None };
         let text = self.run(script, Duration::from_secs(60)).await?.ok("listing files")?;
@@ -545,31 +561,74 @@ fn stream(mut command: tokio::process::Command) -> Remote {
 }
 
 async fn by_agent_run(agent: Agent, script: Script, windows: bool, user: Option<String>) -> Result<Output> {
+    let name = format!("qemu-mcp-{:016x}", helper::random());
     if !windows {
-        let line = posix_line(&script);
-        let (program, args) = match user {
-            Some(user) if script.run_as == RunAs::User => {
-                ("/usr/sbin/runuser", vec!["-u".into(), user, "--".into(), "/bin/sh".into(), "-c".into(), line])
-            }
-            _ => ("/bin/sh", vec!["-c".into(), line]),
-        };
-        return agent.exec(program, &args, None).await;
+        let file = format!("/tmp/{name}");
+        // Nobody else in the guest may read it.
+        let line = format!("(umask 077; : > {file}); exec > {file} 2>&1\n{}", posix_line(&script));
+        let mut args = vec!["/bin/sh".to_owned(), "-c".into(), line];
+        if let Some(user) = user.filter(|_| script.run_as == RunAs::User) {
+            args.splice(0..0, ["runuser".into(), "-u".into(), user, "--".into()]);
+        }
+        return agent.run("setsid", &args, &file, &file, windows).await;
     }
-    if script.shell == Shell::None {
-        return agent.exec(&script.text, &script.args, None).await;
-    }
-    let (extension, text) = windows_script(script.shell, &script.text, script.cwd.as_deref());
-    let path = format!(r"C:\Windows\Temp\qemu-mcp-{:016x}.{extension}", helper::random());
+    let (shell, text) = match script.shell {
+        Shell::None => (Shell::Cmd, batch_line(&script.text, &script.args)),
+        shell => (shell, script.text),
+    };
+    let (extension, text) = windows_script(shell, &text, script.cwd.as_deref());
+    let path = format!(r"C:\Windows\Temp\{name}");
+    let file = format!("{path}.{extension}");
     let mut source = text.as_bytes();
-    agent.write(&path, |buffer| Ok(Read::read(&mut source, buffer)?)).await?;
-    let (program, args) = script_command(script.shell, &path);
-    let result = agent.exec(program, &args, None).await;
-    let _ = agent.exec("cmd.exe", &["/d".into(), "/c".into(), "del".into(), path], None).await;
-    result
+    agent.write(&file, |buffer| Ok(Read::read(&mut source, buffer)?)).await?;
+    let (program, args) = script_command(shell, &file);
+    let line = format!("{program} {} > {path}.out 2>&1", args.join(" "));
+    agent.run("cmd.exe", &["/d".into(), "/c".into(), line], &format!("{path}.out"), &format!("{path}.*"), windows).await
+}
+
+/// A program and its arguments as a line of a batch file.
+fn batch_line(program: &str, args: &[String]) -> String {
+    let mut line = format!("\"{}\"", program.replace('%', "%%"));
+    for arg in args {
+        line.push(' ');
+        for c in windows_word(arg).chars() {
+            match c {
+                '%' => line += "%%",
+                // Also the quotes, so that they only count for the program.
+                '^' | '&' | '|' | '<' | '>' | '(' | ')' | '"' => line.extend(['^', c]),
+                c => line.push(c),
+            }
+        }
+    }
+    line
+}
+
+/// An argument the way programs on Windows take their command line apart.
+fn windows_word(word: &str) -> String {
+    if !word.is_empty() && !word.contains([' ', '\t', '"']) {
+        return word.to_owned();
+    }
+    let mut text = String::from('"');
+    let mut slashes = 0;
+    for c in word.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                // Backslashes only count in front of a quote.
+                text.extend(std::iter::repeat_n('\\', slashes + 1));
+                slashes = 0;
+            }
+            _ => slashes = 0,
+        }
+        text.push(c);
+    }
+    text.extend(std::iter::repeat_n('\\', slashes));
+    text.push('"');
+    text
 }
 
 fn posix_line(script: &Script) -> String {
-    let mut line = script.cwd.as_ref().map(|c| format!("cd {} && ", ssh::quote(c))).unwrap_or_default();
+    let mut line = script.cwd.as_ref().map(|c| format!("cd {} || exit 1\n", ssh::quote(c))).unwrap_or_default();
     if script.shell == Shell::None {
         let words = std::iter::once(&script.text).chain(&script.args).map(|w| ssh::quote(w));
         line += &words.collect::<Vec<_>>().join(" ");
@@ -596,7 +655,14 @@ mod tests {
             run_as: RunAs::Admin,
             cwd: Some("/tmp".into()),
         };
-        assert_eq!(posix_line(&script), "cd '/tmp' && 'ls' 'a b'");
+        assert_eq!(posix_line(&script), "cd '/tmp' || exit 1\n'ls' 'a b'");
+    }
+
+    #[test]
+    fn arguments_survive_a_batch_file() {
+        let words = [r"C:\a b\", r#"say "hi""#, "50%", "a&b", ""].map(String::from);
+        let line = batch_line(r"C:\Program Files\x.exe", &words);
+        assert_eq!(line, r#""C:\Program Files\x.exe" ^"C:\a b\\^" ^"say \^"hi\^"^" 50%% a^&b ^"^""#);
     }
 
     #[test]

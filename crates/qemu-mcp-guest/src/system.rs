@@ -171,7 +171,8 @@ pub fn is_elevated() -> bool {
 
 pub fn set_clock(unix_ms: i64) -> Answer {
     // FILETIME counts 100 ns since 1601.
-    let ticks = (unix_ms + 11_644_473_600_000) * 10_000;
+    let ticks = unix_ms.checked_add(11_644_473_600_000).and_then(|ms| ms.checked_mul(10_000));
+    let ticks = ticks.ok_or_else(|| fault("there is no such time"))?;
     let time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let mut system = SYSTEMTIME::default();
     // SAFETY: the pointers belong to local variables.

@@ -11,11 +11,11 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qemu_mcp_proto::Fault;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{ERROR_PRIVILEGE_NOT_HELD, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
@@ -69,12 +69,16 @@ pub fn start(folder: &Path, request: &Request, limited: bool, group: Option<&Gro
     let text = serde_json::to_vec(request).map_err(fault)?;
     std::fs::write(folder.join(REQUEST), text).map_err(fault)?;
     let helper = std::env::current_exe().map_err(fault)?;
-    if !limited {
-        let child = Command::new(helper).arg(OPTION).arg(folder).spawn().map_err(fault)?;
-        return Ok(Handle::from(child));
-    }
     let words = [&helper.to_string_lossy(), OPTION, &folder.to_string_lossy()].map(quote);
-    let (process, thread) = run_like_the_desktop(&words.join(" "))?;
+    let like_the_desktop = if limited { run_like_the_desktop(&words.join(" "))? } else { None };
+    let Some((process, thread)) = like_the_desktop else {
+        let child = Command::new(helper).arg(OPTION).arg(folder).spawn().map_err(fault)?;
+        let process = Handle::from(child);
+        if let Some(group) = group {
+            group.add(process.0);
+        }
+        return Ok(process);
+    };
     if let Some(group) = group {
         group.add(process.0);
     }
@@ -96,20 +100,19 @@ pub fn progress(folder: &Path, process: &Handle) -> Result<Option<Progress>, Fau
 }
 
 /// Starts a program with the rights that the desktop has: those of a normal program,
-/// although the helper is an administrator. Returns its process and its halted thread.
-fn run_like_the_desktop(line: &str) -> Result<(Handle, Handle), Fault> {
+/// although the helper is an administrator. Returns its process and its halted thread, or
+/// nothing if the helper is none and has the same rights itself.
+fn run_like_the_desktop(line: &str) -> Result<Option<(Handle, Handle)>, Fault> {
     let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    let desktop = desktop().ok_or_else(|| {
+        fault_with(
+            "there is no desktop, and its rights are needed to start a program like a normal user",
+            "wait until the user has signed in, or start it as admin",
+        )
+    })?;
     // SAFETY: all pointers belong to local variables that outlive the calls.
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
-        if pid == 0 {
-            return Err(fault_with(
-                "the desktop is not there yet, and its rights are needed to start a program like a normal user",
-                "wait a moment, or start it as admin",
-            ));
-        }
-        let desktop = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(fault)?);
+        let desktop = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, desktop).map_err(fault)?);
         let mut token = HANDLE::default();
         OpenProcessToken(desktop.0, TOKEN_DUPLICATE, &mut token).map_err(fault)?;
         let token = Handle(token);
@@ -120,7 +123,7 @@ fn run_like_the_desktop(line: &str) -> Result<(Handle, Handle), Fault> {
         let primary = Handle(primary);
         let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
         let mut info = PROCESS_INFORMATION::default();
-        CreateProcessWithTokenW(
+        let started = CreateProcessWithTokenW(
             primary.0,
             CREATE_PROCESS_LOGON_FLAGS(0),
             None,
@@ -130,9 +133,30 @@ fn run_like_the_desktop(line: &str) -> Result<(Handle, Handle), Fault> {
             None,
             &startup,
             &mut info,
-        )
-        .map_err(|e| fault(format!("Windows does not start programs with normal rights: {}", e.message())))?;
-        Ok((Handle(info.hProcess), Handle(info.hThread)))
+        );
+        match started {
+            Ok(()) => Ok(Some((Handle(info.hProcess), Handle(info.hThread)))),
+            Err(e) if e.code() == ERROR_PRIVILEGE_NOT_HELD.to_hresult() => Ok(None),
+            Err(e) => Err(fault(format!("Windows does not start programs with normal rights: {}", e.message()))),
+        }
+    }
+}
+
+/// The process that shows the desktop. Right after the user has signed in, the helper may run
+/// before it.
+fn desktop() -> Option<u32> {
+    let begin = Instant::now();
+    loop {
+        let mut pid = 0;
+        // SAFETY: the pointer belongs to a local variable. Without a desktop the call fails.
+        unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid)) };
+        if pid != 0 {
+            return Some(pid);
+        }
+        if begin.elapsed() > Duration::from_secs(15) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

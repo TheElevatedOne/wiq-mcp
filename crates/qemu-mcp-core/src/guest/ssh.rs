@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 
 use crate::backend::{Backend, on};
@@ -38,6 +38,10 @@ impl Ssh {
         let data = crate::data_dir();
         std::fs::create_dir_all(&data)?;
         let key: PathBuf = expand(self.config.key.as_deref().unwrap_or_default());
+        // Without the file ssh would try the user's own keys.
+        if !key.is_file() {
+            bail!("there is no key {} for the VM. Check `guest.key` in the config", key.display());
+        }
         let user = self.config.user.as_deref().unwrap_or("root");
         let mut command = Command::new("ssh");
         command
@@ -45,7 +49,7 @@ impl Ssh {
             .args(["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
             .args(["-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR"])
             .arg("-o")
-            .arg(format!("UserKnownHostsFile={}", data.join("known_hosts").display()))
+            .arg(format!("UserKnownHostsFile=\"{}\"", data.join("known_hosts").display()))
             .arg("-i")
             .arg(key)
             .args(["-p", &self.config.port.to_string()])
@@ -70,6 +74,15 @@ impl Ssh {
         bytes.extend(output.stderr);
         Ok(super::Output { code: output.status.code().unwrap_or(-1), bytes })
     }
+}
+
+/// The same command, but it ends in the guest when the connection does: sshd only closes the
+/// input of a program, and most programs do not mind. So the input has to stay open until then.
+pub fn on_a_leash(line: &str) -> String {
+    const WATCH: &str = "exec 3<&0 < /dev/null; { read -r _ <&3; kill -s TERM -- -$$; } > /dev/null 2>&1 & w=$!; \
+                         exec 3<&-; sh -c \"$1\"; c=$?; kill $w; exit $c";
+    // sshd makes this shell the first of a process group.
+    format!("exec sh -c {} sh {}", quote(WATCH), quote(line))
 }
 
 /// One word for a POSIX shell.

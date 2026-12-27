@@ -2,8 +2,10 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
+use qemu_mcp_proto::GUEST_DIR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
@@ -21,6 +23,13 @@ pub fn refresh() {
             unsafe { std::env::set_var(name, value) };
         }
     }
+}
+
+/// Where programs run if nobody says otherwise. The Task Scheduler starts the helper in
+/// System32, which is no place for the files of a command.
+pub fn home() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|home| home.is_dir());
+    home.unwrap_or_else(|| GUEST_DIR.into())
 }
 
 /// What a program would get that starts right after the user has signed in.
