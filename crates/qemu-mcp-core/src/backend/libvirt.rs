@@ -1,17 +1,18 @@
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
-use serde_json::Value;
+use serde_json::{Value, json};
 use virt::connect::Connect;
 use virt::domain::{Domain, DomainRunningReason, DomainState, DomainStateReason};
 use virt::enumutil::Enum;
 use virt::stream::Stream;
 use virt::sys;
 
+use super::media::{self, Medium};
 use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return, wait_for_release};
 use crate::reply::hinted;
 
@@ -170,9 +171,44 @@ impl Libvirt {
         Ok(())
     }
 
-    pub fn checkpoint_restore(&self, name: &str) -> Result<()> {
-        let snapshot = Domain::lookup_snapshot_by_name(&self.domain()?, name, 0).map_err(plain)?;
-        snapshot.revert(sys::VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING).map_err(plain)
+    /// Returns what the user should know although it worked.
+    pub fn checkpoint_restore(&self, name: &str) -> Result<Vec<String>> {
+        let domain = self.domain()?;
+        let find = || Domain::lookup_snapshot_by_name(&domain, name, 0).map_err(plain);
+        let definition = || find()?.xml_desc(sys::VIR_DOMAIN_SNAPSHOT_XML_SECURE).map_err(plain);
+        let redefine = |xml: &str| {
+            domain.create_snapshot_xml(xml, sys::VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE).map(drop).map_err(plain)
+        };
+        let (without, media) = media::take_out(&definition()?)?;
+        if !media.is_empty() {
+            redefine(&without).context("taking the CDs out for the restore")?;
+        }
+        let result = find()?.revert(sys::VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING).map_err(plain);
+        let mut notes = Vec::new();
+        if !media.is_empty() {
+            let back = definition().and_then(|xml| redefine(&media::put_back(&xml, &media)?));
+            if let Err(e) = back {
+                notes.push(format!("The checkpoint has forgotten which CDs were inserted: {e:#}"));
+            }
+        }
+        result?;
+        for medium in &media {
+            if let Err(e) = self.insert(&domain, medium) {
+                notes.push(format!("The drive {} is empty now: {e:#}", medium.target));
+            }
+        }
+        Ok(notes)
+    }
+
+    fn insert(&self, domain: &Domain, medium: &Medium) -> Result<()> {
+        let alias = media::alias(&self.xml(false)?, &medium.target)?.context("the VM has no such drive")?;
+        // libvirt does not look at the trays when a VM continues from saved memory, and then does not open them.
+        self.monitor("blockdev-open-tray", json!({ "id": alias, "force": true }))?;
+        std::thread::sleep(Duration::from_millis(300));
+        let flags = sys::VIR_DOMAIN_AFFECT_LIVE | sys::VIR_DOMAIN_DEVICE_MODIFY_FORCE;
+        domain.update_device_flags(&medium.disk, flags).map_err(plain)?;
+        self.monitor("blockdev-close-tray", json!({ "id": alias }))?;
+        Ok(())
     }
 
     pub fn checkpoint_delete(&self, name: &str) -> Result<()> {

@@ -1031,6 +1031,33 @@ impl Vm {
         Ok(lines)
     }
 
+    /// Puts the VM back to a checkpoint. It is off for a moment, which nobody may take for its end.
+    pub async fn restore(self: &Arc<Self>, session: &Session, name: &str, progress: &Progress) -> Result<Vec<String>> {
+        let _guard = self.lifecycle.lock().await;
+        self.check_holder(session)?;
+        let power = on(&self.backend, |b| b.power()).await?;
+        // What it has changed is thrown away, so do not wait long for the guest.
+        self.wind_down(&power, Duration::from_secs(20), progress).await;
+        self.state().jobs.clear();
+        progress("Going back to the checkpoint".into());
+        let id = name.to_owned();
+        let notes = on(&self.backend, move |b| {
+            b.libvirt().context("checkpoints need backend = \"libvirt\"")?.checkpoint_restore(&id)
+        })
+        .await?;
+        if self.state().ours.is_some() {
+            // It is a new process with another number.
+            let run = on(&self.backend, |b| b.run_id()).await.ok().flatten();
+            self.state().ours = Some(run.unwrap_or_default());
+        }
+        self.remember();
+        let mut lines = vec![format!("{} is back at the checkpoint {name}.", self.name)];
+        lines.extend(notes);
+        lines.extend(self.wait_until_usable(true, progress).await?);
+        self.state().last_used = Instant::now();
+        Ok(lines)
+    }
+
     /// How often this program has started the VM.
     pub fn starts(&self) -> u64 {
         self.state().starts
