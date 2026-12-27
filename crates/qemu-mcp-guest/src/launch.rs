@@ -1,6 +1,7 @@
 //! Programs that the user of the desktop can see.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use qemu_mcp_proto::{Fault, Launched, Window};
@@ -11,6 +12,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR};
 
+use crate::environment;
 use crate::jobs::{new_folder, quote};
 use crate::session::{Answer, Call, fault, fault_with, value};
 use crate::starter::{self, How, Progress, Request};
@@ -87,14 +89,17 @@ pub fn launch(call: &Call, what: What, limited: bool, window_wait_ms: u64) -> An
 pub fn open(what: &Request) -> Result<Option<Handle>, Fault> {
     let file = HSTRING::from(&what.program);
     let parameters = HSTRING::from(what.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
-    let folder = what.cwd.as_ref().map(HSTRING::from);
+    // Like a double click, which starts a program in its own folder.
+    let own = Path::new(&what.program).parent().filter(|p| p.is_absolute()).map(Path::to_owned);
+    let folder = what.cwd.as_ref().map(PathBuf::from).or(own).unwrap_or_else(environment::home);
+    let folder = HSTRING::from(folder.as_path());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // Without a message loop the shell has to finish everything before it returns.
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(parameters.as_ptr()),
-        lpDirectory: folder.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
+        lpDirectory: PCWSTR(folder.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };

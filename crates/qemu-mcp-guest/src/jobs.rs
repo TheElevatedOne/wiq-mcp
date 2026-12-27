@@ -168,29 +168,38 @@ fn first_number() -> u32 {
 
 /// A program without a window. Its input and output are still to be set.
 pub fn quiet(program: &str, args: &[String], cwd: Option<&str>) -> Result<Command, Fault> {
-    let mut command = Command::new(find(program));
-    command.args(args).creation_flags(CREATE_NO_WINDOW.0);
-    if let Some(cwd) = cwd {
-        if !Path::new(cwd).is_dir() {
-            return Err(fault(format!("there is no folder {cwd}")));
-        }
-        command.current_dir(cwd);
+    if let Some(cwd) = cwd
+        && !Path::new(cwd).is_dir()
+    {
+        return Err(fault(format!("there is no folder {cwd}")));
     }
+    let mut command = Command::new(find(program, cwd));
+    command.args(args).creation_flags(CREATE_NO_WINDOW.0);
+    command.current_dir(cwd.map_or_else(environment::home, PathBuf::from));
     Ok(command)
 }
 
-/// Windows only completes the ending .exe, but many tools are scripts, such as npx.cmd.
-fn find(program: &str) -> OsString {
-    let search = |name: &str| {
-        let mut buffer = [0u16; 1024];
-        // SAFETY: the buffer has the size that is passed.
-        let length = unsafe { SearchPathW(None, &HSTRING::from(name), None, Some(&mut buffer), None) } as usize;
-        (1..buffer.len()).contains(&length).then(|| OsString::from_wide(&buffer[..length]))
+/// Windows only completes the ending .exe, but many tools are scripts, such as npx.cmd. And
+/// it looks for a program from the folder of the helper, not from that of the command.
+fn find(program: &str, cwd: Option<&str>) -> OsString {
+    const ENDS: [&str; 4] = [".exe", ".cmd", ".bat", ".com"];
+    let is_complete = ENDS.iter().any(|end| program.to_lowercase().ends_with(end));
+    let ends: &[&str] = if is_complete { &[""] } else { &ENDS };
+    let names: Vec<String> = ends.iter().map(|end| format!("{program}{end}")).collect();
+    let in_path = || names.iter().find_map(|name| search_path(name));
+    let in_folder = || {
+        let folder = Path::new(cwd?);
+        names.iter().map(|name| folder.join(name)).find(|path| path.is_file())
     };
-    if search(program).is_some() || search(&format!("{program}.exe")).is_some() {
-        return program.into();
-    }
-    ["cmd", "bat"].iter().find_map(|end| search(&format!("{program}.{end}"))).unwrap_or_else(|| program.into())
+    let found = if program.contains(['\\', '/']) { in_folder().or_else(in_path) } else { in_path().or_else(in_folder) };
+    found.map_or_else(|| program.into(), PathBuf::into_os_string)
+}
+
+fn search_path(name: &str) -> Option<PathBuf> {
+    let mut buffer = [0u16; 1024];
+    // SAFETY: the buffer has the size that is passed.
+    let length = unsafe { SearchPathW(None, &HSTRING::from(name), None, Some(&mut buffer), None) } as usize;
+    (1..buffer.len()).contains(&length).then(|| OsString::from_wide(&buffer[..length]).into())
 }
 
 pub fn quote(word: &str) -> String {
