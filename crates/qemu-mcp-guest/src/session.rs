@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qemu_mcp_proto::{Decoder, Fault, Frame, MAX_HEADER, MAX_PAYLOAD, Op, PROTOCOL, VERSION, encode};
 use serde::Serialize;
@@ -15,6 +15,9 @@ use crate::{files, input, jobs, launch, ocr, state, system, tunnel, ui, update, 
 
 /// A file may come faster than the disk takes it.
 const MOST_WAITING: usize = 64 << 20;
+
+/// Nothing else is answered while a file waits for its disk, or for a network drive that is gone.
+const DISK_PATIENCE: Duration = Duration::from_secs(20);
 
 /// After this time of refused writes nobody is there who could want an answer.
 const HOST_PATIENCE: Duration = Duration::from_secs(2);
@@ -80,8 +83,24 @@ impl Link {
     /// Keeps the memory small when the host is faster than the disk. A program behind a
     /// tunnel may never take its bytes, so it does not hold up the other requests.
     fn wait_for_the_disk(&self, id: u64) {
-        let is_behind = |r: &Running| r.is_file && r.waiting.load(Ordering::Acquire) > MOST_WAITING;
-        while self.running().get(&id).is_some_and(is_behind) {
+        let mut last = 0;
+        let mut since = Instant::now();
+        loop {
+            let waiting = self.running().get(&id).filter(|r| r.is_file).map(|r| r.waiting.load(Ordering::Acquire));
+            match waiting {
+                Some(now) if now > MOST_WAITING => {
+                    if now != last {
+                        (last, since) = (now, Instant::now());
+                    }
+                }
+                _ => return,
+            }
+            if since.elapsed() > DISK_PATIENCE {
+                let running = self.running().remove(&id);
+                running.into_iter().for_each(Running::cancel);
+                let _ = self.send(&Frame::Failed { id, fault: fault("the disk of the guest takes nothing any more") });
+                return;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
     }
