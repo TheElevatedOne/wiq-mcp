@@ -14,7 +14,10 @@ use virt::stream::Stream;
 use virt::sys;
 
 use super::media::{self, Medium};
-use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return, wait_for_release};
+use super::{
+    Backend, ChannelIo, DISK_FAILED, Power, USB_ALIAS, UsbAddress, WATCHDOG, command_json, unwrap_return,
+    wait_for_release,
+};
 use crate::reply::hinted;
 
 /// What does not fit into the buffer of its socket (about 200 KB) libvirt sends to the guest agent
@@ -237,6 +240,8 @@ impl Backend for Libvirt {
             Enum::Known(DomainState::Shutdown) => Power::Other("shutting down".into()),
             Enum::Known(DomainState::Crashed) => Power::Other("crashed".into()),
             Enum::Known(DomainState::PMSuspended) => Power::Other("asleep".into()),
+            // This is how the crate returns a call that failed.
+            Enum::Unknown(u32::MAX) => bail!("libvirt did not say in which state {} is", self.domain),
             other => Power::Other(format!("in the state {other:?}")),
         })
     }
@@ -377,8 +382,8 @@ impl Backend for Libvirt {
         let (_, reason) = self.domain().ok()?.state().ok()?;
         let Enum::Known(DomainStateReason::Paused(Enum::Known(reason))) = reason else { return None };
         match reason {
-            DomainPausedReason::IOError => Some("its disk could not be written. Is the disk of the host full?".into()),
-            DomainPausedReason::Watchdog => Some("its watchdog has stopped it".into()),
+            DomainPausedReason::IOError => Some(DISK_FAILED.into()),
+            DomainPausedReason::Watchdog => Some(WATCHDOG.into()),
             _ => None,
         }
     }

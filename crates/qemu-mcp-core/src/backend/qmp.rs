@@ -11,7 +11,9 @@ use anyhow::{Context, Result, bail};
 use image::RgbImage;
 use serde_json::{Value, json};
 
-use super::{Backend, ChannelIo, Power, UsbAddress, command_json, unwrap_return, wait_for_release};
+use super::{
+    Backend, ChannelIo, DISK_FAILED, Power, UsbAddress, WATCHDOG, command_json, unwrap_return, wait_for_release,
+};
 use crate::reply::hinted;
 
 pub struct Qmp {
@@ -83,9 +85,18 @@ impl Backend for Qmp {
         let status = self.call("query-status", Value::Null)?;
         Ok(match status["status"].as_str().unwrap_or("unknown") {
             "running" => Power::Running,
-            "paused" => Power::Paused,
+            // The last two are pauses that QEMU makes by itself.
+            "paused" | "io-error" | "watchdog" => Power::Paused,
             other => Power::Other(other.into()),
         })
+    }
+
+    fn why_paused(&self) -> Option<String> {
+        match self.call("query-status", Value::Null).ok()?["status"].as_str()? {
+            "io-error" => Some(DISK_FAILED.into()),
+            "watchdog" => Some(WATCHDOG.into()),
+            _ => None,
+        }
     }
 
     fn run_id(&self) -> Result<Option<String>> {

@@ -92,6 +92,10 @@ pub struct UsbAddress {
     pub alias: String,
 }
 
+/// Why QEMU can stop a VM by itself.
+const DISK_FAILED: &str = "its disk could not be written. Is the disk of the host full?";
+const WATCHDOG: &str = "its watchdog has stopped it";
+
 /// Both directions of a guest channel. Reading and writing happen on different threads.
 pub struct ChannelIo {
     pub reader: Box<dyn Read + Send>,

@@ -12,6 +12,7 @@ use qemu_mcp_core::backend::{Power, UsbAddress, on};
 use qemu_mcp_core::guest::Guest;
 use qemu_mcp_core::screen::is_blank;
 
+use crate::power::{FULL_DISK, check_a_full_disk};
 use crate::screen::picture_of;
 use crate::{dir, guest, input, wait_for};
 
@@ -36,6 +37,7 @@ fn boot() -> Result<Plain> {
         .args(["-nic", "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:20024-:22"])
         .args(["-qmp", &format!("unix:{},server=on,wait=off", at("plain.qmp"))])
         .args(["-vnc", &format!("unix:{}", at("plain.vnc"))])
+        .args(["-blockdev", FULL_DISK, "-device", "virtio-blk-pci,drive=full,addr=0x10"])
         .stdout(Stdio::null())
         .spawn()?;
     Ok(Plain(child))
@@ -93,6 +95,8 @@ async fn a_plain_qemu_can_be_seen_and_used() -> Result<()> {
     assert_eq!(power(&guest).await?, Power::Paused);
     on(&guest.backend, |b| b.pause(false)).await?;
     assert_eq!(power(&guest).await?, Power::Running);
+
+    check_a_full_disk(&guest).await?;
 
     // Somebody looks at it over VNC.
     assert!(!on(&guest.backend, |b| Ok(b.has_viewer())).await?);

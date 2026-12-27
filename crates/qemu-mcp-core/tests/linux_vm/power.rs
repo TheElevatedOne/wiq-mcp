@@ -28,6 +28,30 @@ async fn off(guest: &Guest) -> Result<()> {
     Ok(())
 }
 
+/// A disk without a file. The first write to it fails as if the disk of the host was full.
+pub const FULL_DISK: &str = r#"{ "driver": "blkdebug", "node-name": "full",
+    "image": { "driver": "null-co", "size": 1048576 },
+    "inject-error": [{ "event": "none", "iotype": "write", "errno": 28, "once": true }] }"#;
+
+/// QEMU stops a VM whose disk fails. Needs `FULL_DISK` in it.
+pub async fn check_a_full_disk(guest: &Guest) -> Result<()> {
+    let why = async || on(&guest.backend, |b| Ok(b.why_paused())).await;
+    assert_eq!(why().await?, None);
+    let disk = sh(guest, "until grep -lx 2048 /sys/block/vd?/size; do sleep 0.1; done").await?;
+    let disk = disk.split('/').nth(3).unwrap_or_default().to_owned();
+    // In the background, because whoever starts it stops as well.
+    sh(guest, &format!("(sleep 1; dd if=/dev/zero of=/dev/{disk} bs=4k count=1) > /dev/null 2>&1 &")).await?;
+    wait_for("the pause", Duration::from_secs(10), async || matches!(power(guest).await, Ok(Power::Paused))).await?;
+    let reason = why().await?;
+    println!("paused: {reason:?}");
+    assert!(reason.is_some_and(|r| r.contains("disk")));
+    on(&guest.backend, |b| b.pause(false)).await?;
+    assert_eq!(power(guest).await?, Power::Running);
+    assert_eq!(why().await?, None);
+    assert_eq!(sh(guest, "echo goes on").await?, "goes on\n");
+    Ok(())
+}
+
 /// Where libvirt keeps the saved state of a session VM.
 fn saved_file(domain: &str) -> PathBuf {
     dir().join(format!("config/libvirt/qemu/save/{domain}.save"))
@@ -176,4 +200,22 @@ async fn a_vm_that_ends_from_outside_or_inside_is_noticed() -> Result<()> {
     wait_for("the shutdown", Duration::from_secs(60), async || matches!(power(&guest).await, Ok(OFF))).await?;
     println!("shut down in {:.1} s", begin.elapsed().as_secs_f32());
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs tests/linux-vm"]
+async fn a_full_disk_of_the_host_is_named() -> Result<()> {
+    let guest = running("bios").await?;
+    let ask = async |command: &'static str, text: &str| {
+        let arguments = serde_json::from_str(text)?;
+        on(&guest.backend, move |b| b.monitor(command, arguments)).await
+    };
+    ask("blockdev-add", FULL_DISK).await?;
+    ask("device_add", r#"{ "driver": "virtio-blk-pci", "id": "full-disk", "drive": "full" }"#).await?;
+    let result = check_a_full_disk(&guest).await;
+    // libvirt knows nothing of this disk, so a state that is saved with it could not be loaded.
+    ask("device_del", r#"{ "id": "full-disk" }"#).await?;
+    let out = async || ask("blockdev-del", r#"{ "node-name": "full" }"#).await.is_ok();
+    wait_for("the end of the disk", Duration::from_secs(10), out).await?;
+    result
 }
