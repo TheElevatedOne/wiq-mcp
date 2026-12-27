@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::backend::{Power, on};
+use crate::backend::Power;
 use crate::config::{Guarded, check_inside, expand};
 use crate::daemon::Daemon;
 use crate::ipc::Session;
@@ -268,7 +268,7 @@ impl Context {
     async fn check_awake(&self, tool: &str, vm: Option<&Vm>) -> Result<()> {
         let needs_guest = !tool.starts_with("vm_") && !matches!(tool, "screenshot" | "usb" | "batch");
         let Some(vm) = vm.filter(|vm| needs_guest && vm.check_holder(&self.session).is_ok()) else { return Ok(()) };
-        let state = on(&vm.backend, |b| Ok((b.power()?, b.why_paused()))).await;
+        let state = vm.ask(|b| Ok((b.power()?, b.why_paused()))).await;
         // While it is being saved it is paused as well, and says so itself.
         if let Ok((Power::Paused, why)) = state
             && !vm.state().closing

@@ -290,7 +290,7 @@ fn film(vm: Arc<Vm>, folder: PathBuf) -> AbortHandle {
         let begin = Instant::now();
         let mut last = None;
         loop {
-            if let Ok(picture) = crate::backend::on(&vm.backend, |b| b.screenshot()).await
+            if let Ok(picture) = vm.ask(|b| b.screenshot()).await
                 && last.as_ref().is_none_or(|l| difference(l, &picture) > 0.0005)
             {
                 if let Ok((bytes, _)) = encode(&picture, ImageFormat::Png) {

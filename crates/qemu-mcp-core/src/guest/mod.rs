@@ -140,7 +140,10 @@ impl Guest {
         }
         *slot = None;
         let connected = async {
-            let io = on(&self.backend, |b| b.open_channel(PORT_NAME)).await?;
+            // Others wait for the lock meanwhile, so a hypervisor that hangs must not keep it.
+            let opening = on(&self.backend, |b| b.open_channel(PORT_NAME));
+            let io =
+                tokio::time::timeout(Duration::from_secs(30), opening).await.context("no answer from libvirt")??;
             Helper::connect(io, patience).await
         };
         match connected.await {

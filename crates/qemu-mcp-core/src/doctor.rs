@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use qemu_mcp_proto::{Info, PORT_NAME};
 
-use crate::backend::on;
 use crate::capture::check_usbmon;
 use crate::config::{BackendKind, Channel, expand};
 use crate::reply::human_size;
@@ -26,7 +25,7 @@ impl Findings {
 pub async fn run(vm: &Arc<Vm>) -> String {
     let mut found = Findings(Vec::new());
     let config = &vm.config;
-    let power = match on(&vm.backend, |b| b.power()).await {
+    let power = match vm.ask(|b| b.power()).await {
         Ok(power) => {
             found.check(true, format!("{} is reachable: {power}", vm.name), "");
             power
@@ -36,7 +35,7 @@ pub async fn run(vm: &Arc<Vm>) -> String {
             return found.0.join("\n");
         }
     };
-    if let Ok(Some(needed)) = on(&vm.backend, |b| b.memory_bytes()).await {
+    if let Ok(Some(needed)) = vm.ask(|b| b.memory_bytes()).await {
         let free = available_ram().unwrap_or(0);
         let reserve = (vm.global.defaults.min_free_ram_gb * (1u64 << 30) as f64) as u64;
         found.check(
@@ -55,7 +54,7 @@ pub async fn run(vm: &Arc<Vm>) -> String {
     }
     let uses_agent = matches!(config.channel(), Channel::Helper | Channel::Agent);
     if config.backend == BackendKind::Libvirt && uses_agent {
-        let ports = on(&vm.backend, |b| {
+        let ports = vm.ask(|b| {
             let Some(vm) = b.libvirt() else { return Ok(Vec::new()) };
             vm.channels(true)
         });

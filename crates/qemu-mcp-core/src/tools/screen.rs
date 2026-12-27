@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Context, count, ui};
-use crate::backend::{Button, Pointer, on};
+use crate::backend::{Button, Pointer};
 use crate::config::Screen;
 use crate::input;
 use crate::reply::{Reply, from_guest, hinted};
@@ -61,7 +61,7 @@ pub async fn screenshot(cx: &Context, args: ScreenshotArgs) -> Result<Reply> {
 }
 
 pub async fn grab(vm: &Vm) -> Result<RgbImage> {
-    on(&vm.backend, |b| b.screenshot()).await
+    vm.ask(|b| b.screenshot()).await
 }
 
 /// Puts a picture into the answer and remembers how its pixels lie on the screen.
@@ -220,7 +220,7 @@ async fn move_mouse(
 ) -> Result<()> {
     let at =
         move |(x, y): (i32, i32)| Pointer::Move { x: input::absolute(x, screen.0), y: input::absolute(y, screen.1) };
-    let send = |events: Vec<Pointer>| on(&vm.backend, move |b| b.pointer(&events));
+    let send = |events: Vec<Pointer>| vm.ask(move |b| b.pointer(&events));
     let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
     let press = |button| [Pointer::Button { button, down: true }, Pointer::Button { button, down: false }];
     send(vec![at(from)]).await?;
@@ -278,7 +278,7 @@ async fn hold_keys(vm: &Arc<Vm>, codes: &[u16], down: bool) -> Result<()> {
             Ok(serde_json::json!({"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}))
         })
         .collect::<Result<_>>()?;
-    on(&vm.backend, move |b| b.monitor("input-send-event", serde_json::json!({ "events": events }))).await?;
+    vm.ask(move |b| b.monitor("input-send-event", serde_json::json!({ "events": events }))).await?;
     Ok(())
 }
 
@@ -345,7 +345,7 @@ pub async fn keyboard(cx: &Context, args: KeyboardArgs) -> Result<Reply> {
     if let Some(keys) = &args.keys {
         let chords = keys.split_whitespace().map(input::parse_chord).collect::<Result<Vec<_>>>()?;
         for codes in chords {
-            on(&vm.backend, move |b| b.keys(&codes, 60)).await?;
+            vm.ask(move |b| b.keys(&codes, 60)).await?;
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         done.push(format!("Pressed {keys}"));
@@ -366,7 +366,7 @@ pub async fn type_on_host(vm: &Vm, text: &str) -> Result<()> {
     }
     for (key, shift) in text.chars().filter_map(input::for_char) {
         let codes = if shift { vec![input::SHIFT, key] } else { vec![key] };
-        on(&vm.backend, move |b| b.keys(&codes, 15)).await?;
+        vm.ask(move |b| b.keys(&codes, 15)).await?;
     }
     Ok(())
 }
