@@ -160,12 +160,12 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    /// Whether somebody watches the VM in a SPICE viewer.
+    /// Whether somebody watches the VM in a SPICE or VNC viewer.
     fn has_viewer(&self) -> bool {
-        self.monitor("query-spice", Value::Null)
-            .ok()
-            .and_then(|v| v.get("channels")?.as_array().map(|c| !c.is_empty()))
-            .unwrap_or(false)
+        [("query-spice", "channels"), ("query-vnc", "clients")].iter().any(|(command, connected)| {
+            let answer = self.monitor(command, Value::Null).unwrap_or_default();
+            answer[*connected].as_array().is_some_and(|list| !list.is_empty())
+        })
     }
 }
 
