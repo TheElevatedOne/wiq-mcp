@@ -777,7 +777,7 @@ async fn mixed(desk: &Desk) -> Result<()> {
     }
     let (mut slowest, mut count) = (Duration::ZERO, 0u32);
     let begin = Instant::now();
-    while transfers.len() > 0 {
+    while !transfers.is_empty() {
         let asked = Instant::now();
         let _: Info = helper.ask(Op::Info).await?;
         slowest = slowest.max(asked.elapsed());
