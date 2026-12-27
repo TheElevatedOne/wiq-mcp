@@ -57,6 +57,12 @@ pub struct Holder {
     pub since: i64,
 }
 
+impl Holder {
+    pub fn minutes(&self) -> i64 {
+        ((chrono::Utc::now().timestamp() - self.since) / 60).max(0)
+    }
+}
+
 pub struct Job {
     pub remote: Remote,
     pub command: String,
@@ -401,7 +407,7 @@ impl Vm {
 
     fn taken(&self, state: &VmState, caller: &Session) -> anyhow::Error {
         let Some(holder) = &state.holder else { return anyhow::anyhow!("{} is not free", self.name) };
-        let minutes = (chrono::Utc::now().timestamp() - holder.since) / 60;
+        let minutes = holder.minutes();
         let purpose = if holder.purpose.is_empty() { "no purpose given" } else { &holder.purpose };
         let text = format!("{} is in use by {} for {minutes} min: {purpose}", self.name, holder.session.describe());
         match state.gone_since {
@@ -603,7 +609,9 @@ impl Vm {
         match self.wait_until_usable(resumed, progress).await {
             Ok(more) => lines.extend(more),
             Err(e) => {
-                self.forget_run().await;
+                if matches!(self.ask(|b| b.power()).await, Ok(Power::Off { .. })) {
+                    self.forget_run().await;
+                }
                 return Err(e);
             }
         }
@@ -965,7 +973,10 @@ impl Vm {
             _ if self.state().ours.as_deref() == Some("") => {
                 format!("{} did not start. It is {}.", self.name, Power::Off { saved })
             }
-            true => format!("{} is off and has a saved state: somebody else has saved it.", self.name),
+            true => format!(
+                "{} is off and has a saved state: somebody else has saved it, or a daemon that was ended meanwhile.",
+                self.name
+            ),
             false => format!(
                 "{} is off, without a saved state: it was shut down from the inside or by somebody else, or it crashed. \
                  vm_start boots it.",

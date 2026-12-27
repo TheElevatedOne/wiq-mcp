@@ -70,7 +70,7 @@ async fn describe(cx: &Context, vm: &Vm) -> String {
         Some(holder) => {
             let who =
                 if holder.session.id == cx.session.id { "this session".into() } else { holder.session.describe() };
-            let minutes = (chrono::Utc::now().timestamp() - holder.since) / 60;
+            let minutes = holder.minutes();
             text += &format!("  used by {who} for {minutes} min: {}\n", holder.purpose);
         }
         None if is_on && state.ours.is_none() => text += "  nobody here uses it; somebody else started it\n",

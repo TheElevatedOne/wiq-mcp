@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use nusb::{DeviceInfo, MaybeFuture};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{USB_ALIAS, UsbAddress, on};
+use crate::backend::{USB_ALIAS, UsbAddress};
 use crate::config::UsbPattern;
 use crate::reply::hinted;
 use crate::vm::Vm;
@@ -124,7 +124,7 @@ impl Vm {
         }
         let address = new_address(&device);
         let target = address.clone();
-        on(&self.backend, move |b| b.usb_attach(&target)).await?;
+        self.ask(move |b| b.usb_attach(&target)).await?;
         let attachment =
             Attachment { history: vec![device.id()], device, address: Some(address), pattern, gone_since: None };
         let mut state = self.state();
@@ -159,7 +159,7 @@ impl Vm {
                 lines.push(format!("{what}: was not on the bus"));
                 continue;
             };
-            if let Err(e) = on(&self.backend, move |b| b.usb_detach(&address)).await {
+            if let Err(e) = self.ask(move |b| b.usb_detach(&address)).await {
                 lines.push(format!("{what}: could not be detached: {e:#}"));
                 // It is still in the VM, and the next attempt has to know it.
                 self.state().usb.push(attachment);
@@ -208,7 +208,7 @@ impl Vm {
         for attempt in 0..8 {
             let address = new_address(&device);
             let target = address.clone();
-            match on(&self.backend, move |b| b.usb_attach(&target)).await {
+            match self.ask(move |b| b.usb_attach(&target)).await {
                 Ok(()) => {
                     let still_wanted = {
                         let mut state = self.state();
@@ -226,7 +226,7 @@ impl Vm {
                     };
                     if !still_wanted {
                         // A tool detached it in the meantime.
-                        let _ = on(&self.backend, move |b| b.usb_detach(&address)).await;
+                        let _ = self.ask(move |b| b.usb_detach(&address)).await;
                     }
                     break;
                 }
@@ -239,7 +239,7 @@ impl Vm {
         }
         self.usb_changed();
         if let Some(stale) = stale {
-            let _ = on(&self.backend, move |b| b.usb_detach(&stale)).await;
+            let _ = self.ask(move |b| b.usb_detach(&stale)).await;
         }
     }
 
@@ -261,7 +261,7 @@ impl Vm {
         };
         self.usb_changed();
         for address in stale {
-            let _ = on(&self.backend, move |b| b.usb_detach(&address)).await;
+            let _ = self.ask(move |b| b.usb_detach(&address)).await;
         }
     }
 }
