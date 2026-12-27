@@ -1,6 +1,8 @@
 //! Recordings of what a device or a program does, with labels that make them readable.
 
+mod changes;
 mod labels;
+mod network;
 mod usbmon;
 
 use std::path::{Path, PathBuf};
@@ -97,7 +99,7 @@ impl Capture {
             Kind::Network => {
                 let etl = format!("{base}.etl");
                 let text = format!(
-                    "pktmon stop 2>&1 | Out-Null\npktmon start --capture --pkt-size 0 --file-size 1024 --file-name {}",
+                    "pktmon stop 2>&1 | Out-Null\npktmon start --capture --comp nics --pkt-size 0 --file-size 1024 --file-name {}",
                     ps_quote(&etl)
                 );
                 vm.guest.run(Script::powershell(text), Duration::from_secs(60)).await?.ok("pktmon start")?;
@@ -165,22 +167,35 @@ impl Capture {
                 vm.guest.run(Script::powershell(text), long).await?.ok("pktmon stop")?;
                 vm.guest.pull(&pcap, &self.files[0]).await?;
                 let _ = vm.guest.run(Script::powershell(remove(&[&pcap])), Duration::from_secs(30)).await;
+                let file = self.files[0].clone();
+                notes.push(match tokio::task::spawn_blocking(move || network::servers(&file)).await? {
+                    Ok(text) => text,
+                    Err(e) => format!("The recording cannot be summed up: {e:#}"),
+                });
             }
             Running::Procmon { program, base } => {
                 let text = format!(
                     "$p = {}\nStart-Process -FilePath $p -ArgumentList '/Terminate' -Wait\n\
                      while (Get-Process -Name 'Procmon*') {{ Start-Sleep -Milliseconds 300 }}\n\
-                     Start-Process -FilePath $p -Wait -ArgumentList @('/AcceptEula', '/Quiet', '/OpenLog', ('\"' + {} + '\"'), '/SaveAs', ('\"' + {} + '\"'))",
+                     Start-Process -FilePath $p -Wait -ArgumentList @('/AcceptEula', '/Quiet', '/OpenLog', ('\"' + {} + '\"'), '/SaveApplyFilter', '/SaveAs', ('\"' + {} + '\"'))\n\
+                     [int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes",
                     ps_quote(program),
                     ps_quote(&format!("{base}.pml")),
                     ps_quote(&format!("{base}.csv"))
                 );
-                vm.guest.run(Script::powershell(text), long).await?.ok("exporting the recording")?;
+                let output = vm.guest.run(Script::powershell(text), long).await?.ok("exporting the recording")?;
                 let csv = format!("{base}.csv");
                 vm.guest.pull(&csv, &self.files[0]).await?;
                 let _ = vm.guest.run(Script::powershell(remove(&[&csv])), Duration::from_secs(30)).await;
-                notes.push(busiest(&self.files[0]).unwrap_or_default());
-                notes.push(format!("the original is {base}.pml in the VM"));
+                let file = self.files[0].clone();
+                notes.push(match tokio::task::spawn_blocking(move || changes::summary(&file)).await? {
+                    Ok(text) => text,
+                    Err(e) => format!("The recording cannot be summed up: {e:#}"),
+                });
+                if let Some(minutes) = output.lines().last().and_then(|l| l.trim().parse::<i32>().ok()) {
+                    notes.push(labels::in_guest_time(&self.files[0], minutes));
+                }
+                notes.push(format!("The original is {base}.pml in the VM."));
             }
             Running::Screen(task) => {
                 task.abort();
@@ -257,8 +272,8 @@ async fn usbpcap(vm: &Arc<Vm>, base: &str, name: &str, dir: &Path) -> Result<(Ve
 
 async fn find_procmon(vm: &Arc<Vm>) -> Result<String> {
     let text = "$places = @(\"$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\", \"$env:ProgramFiles\\WinGet\\Packages\", 'C:\\Tools', 'C:\\SysinternalsSuite')\n\
-                $found = (Get-Command Procmon64.exe, Procmon.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source\n\
-                if (-not $found) { $found = $places | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Recurse -Filter 'Procmon64.exe' -ErrorAction SilentlyContinue } | Select-Object -First 1 -ExpandProperty FullName }\n\
+                $found = $places | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Recurse -Filter 'Procmon64.exe' -ErrorAction SilentlyContinue } | Select-Object -First 1 -ExpandProperty FullName\n\
+                if (-not $found) { $found = (Get-Command Procmon64.exe, Procmon.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source }\n\
                 $found\nexit 0";
     let output = vm.guest.run(Script::powershell(text), Duration::from_secs(60)).await?.text();
     match output.trim() {
@@ -268,23 +283,6 @@ async fn find_procmon(vm: &Arc<Vm>) -> Result<String> {
         )),
         path => Ok(path.to_owned()),
     }
-}
-
-/// The processes that did most, from the CSV of Process Monitor.
-fn busiest(csv: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(csv).ok()?;
-    let mut counts = std::collections::HashMap::<&str, usize>::new();
-    let mut total = 0;
-    // "Time of Day","Process Name","PID","Operation","Path","Result","Detail"
-    for line in text.lines().skip(1) {
-        let process = line.split("\",\"").nth(1)?;
-        *counts.entry(process).or_default() += 1;
-        total += 1;
-    }
-    let mut counts: Vec<_> = counts.into_iter().collect();
-    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    let top: Vec<String> = counts.iter().take(12).map(|(p, n)| format!("{p} {n}")).collect();
-    Some(format!("{total} events. Search the CSV by process name; most active: {}", top.join(", ")))
 }
 
 fn film(vm: Arc<Vm>, folder: PathBuf) -> AbortHandle {

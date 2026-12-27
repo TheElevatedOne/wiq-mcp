@@ -106,7 +106,7 @@ pub struct CaptureArgs {
     action: CaptureAction,
     /// For start.
     kind: Option<Kind>,
-    /// Name of the files, for start and stop. stop without it ends all captures.
+    /// Name of the files, for start. mark and stop without it mean all captures.
     name: Option<String>,
     /// For mark, such as "vibration 40%".
     label: Option<String>,
@@ -172,8 +172,13 @@ pub async fn capture(cx: &Context, args: CaptureArgs) -> Result<Reply> {
             if state.captures.is_empty() {
                 return Err(hinted("no capture is running", "call capture with action=start"));
             }
-            for capture in state.captures.values_mut() {
+            if let Some(name) = &args.name {
+                let Some(capture) = state.captures.get_mut(name) else { bail!("no capture called {name} is running") };
                 capture.mark(label, now)?;
+            } else {
+                for capture in state.captures.values_mut() {
+                    capture.mark(label, now)?;
+                }
             }
             Ok(Reply::text(format!("Marked \"{label}\".")))
         }

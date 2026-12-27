@@ -37,6 +37,22 @@ pub fn append(capture: &Path, label: &str, at: f64) -> Result<()> {
     Ok(())
 }
 
+/// When the labels were set, by a clock that is `offset` minutes ahead of UTC. The CSV of
+/// Process Monitor has no other times.
+pub fn in_guest_time(capture: &Path, offset: i32) -> String {
+    let labels: Vec<Label> =
+        std::fs::read(path(capture)).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
+    let list: Vec<String> = labels
+        .iter()
+        .filter_map(|l| {
+            let time = chrono::DateTime::from_timestamp_millis((l.start * 1000.0) as i64)?;
+            let time = time + chrono::Duration::minutes(offset.into());
+            Some(format!("\"{}\" {}", l.label, time.format("%-I:%M:%S %p")))
+        })
+        .collect();
+    if list.is_empty() { String::new() } else { format!("Labels in the time of the CSV: {}", list.join(", ")) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +68,8 @@ mod tests {
         let labels: Vec<Label> = serde_json::from_slice(&std::fs::read(path(&capture)).unwrap()).unwrap();
         let ends: Vec<Option<f64>> = labels.iter().map(|l| l.end).collect();
         assert_eq!(ends, [Some(12.5), Some(11.0), None]);
+        let times = in_guest_time(&capture, -480);
+        assert!(times.contains("\"vibration 50%\" 4:00:12 PM"), "{times}");
         assert!(path(&capture).ends_with("a.pcap.actions.json"));
         std::fs::remove_dir_all(dir).unwrap();
     }

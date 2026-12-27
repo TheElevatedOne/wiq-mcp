@@ -289,8 +289,11 @@ pub async fn software(cx: &Context, args: SoftwareArgs) -> Result<Reply> {
     let quiet = "--accept-source-agreements --disable-interactivity";
     let each = |verb: &str, options: &str| {
         let ids: Vec<String> = package.split_whitespace().map(ps_quote).collect();
+        let winget = format!("winget {verb} --exact --id $id {options} {quiet}");
+        // winget does not let an administrator install what is meant for one user. For everybody it does.
         format!(
-            "$failed = 0\nforeach ($id in @({})) {{\n  \"== $id\"\n  winget {verb} --exact --id $id {options} {quiet}\n  \
+            "$failed = 0\nforeach ($id in @({})) {{\n  \"== $id\"\n  {winget}\n  \
+             if ($LASTEXITCODE -eq {FOR_ONE_USER}) {{ {winget} --scope machine }}\n  \
              if ($LASTEXITCODE -ne 0) {{ $failed = $LASTEXITCODE }}\n}}\n$global:LASTEXITCODE = $failed",
             ids.join(", ")
         )
@@ -311,8 +314,17 @@ pub async fn software(cx: &Context, args: SoftwareArgs) -> Result<Reply> {
             *text = without_progress_bars(text);
         }
     }
+    if reply.failed && args.action == SoftwareAction::Install {
+        reply = reply.and_text(
+            "Next: some programs can only be installed without administrator rights: \
+             run with as=user and `winget install --exact --id ID --silent --accept-package-agreements`",
+        );
+    }
     Ok(reply)
 }
+
+/// APPINSTALLER_CLI_ERROR_INSTALLER_PROHIBITS_ELEVATION and its like, as winget exits with it.
+const FOR_ONE_USER: i32 = -1978335107;
 
 /// winget draws its progress with block characters and spinners, one line per step.
 fn without_progress_bars(text: &str) -> String {
