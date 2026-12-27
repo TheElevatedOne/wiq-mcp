@@ -251,6 +251,8 @@ async fn a_broken_config_does_not_make_a_running_vm_unreachable() {
         let status = server.call("vm_status", json!({})).await;
         assert!(status.text.contains("used by this session"), "{}", status.text);
         assert_eq!(status.text.contains("The config cannot be used"), broken == "[vm.test", "{}", status.text);
+        let status = world.run(&["vm", "status"]);
+        assert!(status.out.contains("used by session a"), "{}{}", status.out, status.err);
     }
     let saved = server.call("vm_save", json!({ "vm": "test" })).await;
     assert!(!saved.failed && saved.text.contains("test is free again"), "{}", saved.text);

@@ -291,7 +291,8 @@ fn word<T: ValueEnum>(value: T) -> String {
 }
 
 async fn call(tool: &str, args: Value) -> Result<Reply> {
-    let config = Config::load()?;
+    // With a mistake in the config a running VM can still be saved. The daemon names the mistake.
+    let config = Config::load().unwrap_or_default();
     let session = Session::current(&config.defaults.session_env, &config.hooks.pass_env, false);
     let mut tries = 0;
     loop {
