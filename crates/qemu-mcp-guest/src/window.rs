@@ -1,8 +1,16 @@
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use qemu_mcp_proto::{Rect, Window, WindowAct};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
+    OpenInputDesktop, UOI_NAME,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -20,12 +28,75 @@ use crate::input::{nudge, tap};
 use crate::session::{Answer, fault, fault_with, value};
 use crate::system::Handle;
 
+/// The program that asks whether another one may run as an admin.
+const PROMPT: &str = "consent.exe";
+pub const PROMPT_IS_OPEN: &str = "an admin prompt is open";
+
 pub fn handle(hwnd: i64) -> HWND {
     HWND(hwnd as isize as *mut _)
 }
 
 fn number(hwnd: HWND) -> i64 {
     hwnd.0 as isize as i64
+}
+
+/// Windows shows admin prompts and the lock screen on a desktop of its own. No program can see
+/// that or type into it, whatever its rights are.
+pub fn covered_by() -> Option<&'static str> {
+    // SAFETY: the desktop is closed again. The other one belongs to this thread.
+    let is_ours = unsafe {
+        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
+            Ok(shown) => {
+                let own = GetThreadDesktop(GetCurrentThreadId()).map(desktop_name).unwrap_or_default();
+                let name = desktop_name(shown);
+                let _ = CloseDesktop(shown);
+                name == own
+            }
+            Err(e) => e.code() != ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    };
+    // Windows can be told to show the prompt among the other windows, but it takes no input there.
+    if is_ours && !process_of(unsafe { GetForegroundWindow() }).eq_ignore_ascii_case(PROMPT) {
+        return None;
+    }
+    let is_prompt = is_ours || is_running(PROMPT);
+    Some(if is_prompt { PROMPT_IS_OPEN } else { "the guest is locked, or waits for somebody to sign in" })
+}
+
+fn process_of(window: HWND) -> String {
+    let mut pid = 0;
+    // SAFETY: the pointer belongs to a local variable. Without a window the call fails.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    process_name(pid)
+}
+
+fn desktop_name(desktop: HDESK) -> String {
+    let mut buffer = [0u16; 256];
+    let mut size = 0;
+    // SAFETY: the buffer has the size that is passed.
+    let read = unsafe {
+        let to = Some(buffer.as_mut_ptr().cast());
+        GetUserObjectInformationW(HANDLE(desktop.0), UOI_NAME, to, size_of_val(&buffer) as u32, Some(&mut size))
+    };
+    let length = if read.is_ok() { (size as usize / 2).saturating_sub(1).min(buffer.len()) } else { 0 };
+    String::from_utf16_lossy(&buffer[..length])
+}
+
+fn is_running(program: &str) -> bool {
+    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // SAFETY: the entry belongs to this function and tells its size.
+    unsafe {
+        let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map(Handle) else { return false };
+        let mut more = Process32FirstW(all.0, &mut entry).is_ok();
+        while more {
+            let name = String::from_utf16_lossy(&entry.szExeFile);
+            if name.split('\0').next().is_some_and(|name| name.eq_ignore_ascii_case(program)) {
+                return true;
+            }
+            more = Process32NextW(all.0, &mut entry).is_ok();
+        }
+    }
+    false
 }
 
 pub fn exists(hwnd: i64) -> bool {
@@ -106,18 +177,19 @@ fn attribute<T: Default>(hwnd: HWND, which: i32) -> Option<T> {
 }
 
 fn process_name(pid: u32) -> String {
+    // SAFETY: any number may be passed.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map(Handle);
+    process.map_or_else(|_| String::new(), |process| program_of(&process))
+}
+
+/// The file name of the program that a process runs.
+pub fn program_of(process: &Handle) -> String {
     let mut buffer = [0u16; 1024];
     let mut size = buffer.len() as u32;
     // SAFETY: the buffer has the size that is passed.
-    let named = unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map(Handle).and_then(|process| {
-            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size)
-        })
-    };
-    if named.is_err() {
-        return String::new();
-    }
-    let path = String::from_utf16_lossy(&buffer[..size as usize]);
+    let named =
+        unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size) };
+    let path = String::from_utf16_lossy(&buffer[..if named.is_ok() { size as usize } else { 0 }]);
     path.rsplit('\\').next().unwrap_or_default().to_owned()
 }
 
@@ -222,15 +294,27 @@ fn focus(window: HWND) -> Answer {
 
 /// Threads that share their input also share the right to set the window in front.
 fn share_input(front: HWND, target: HWND) {
-    // SAFETY: as above. A window that hangs would hold up this thread as well.
-    unsafe {
-        if IsHungAppWindow(front).as_bool() || IsHungAppWindow(target).as_bool() {
-            return;
-        }
-        let (here, there) = (GetCurrentThreadId(), GetWindowThreadProcessId(front, None));
-        if there != 0 && there != here && AttachThreadInput(here, there, true).as_bool() {
-            let _ = SetForegroundWindow(target);
-            let _ = AttachThreadInput(here, there, false);
-        }
+    // SAFETY: as above.
+    let (is_hung, there) = unsafe {
+        (IsHungAppWindow(front).as_bool() || IsHungAppWindow(target).as_bool(), GetWindowThreadProcessId(front, None))
+    };
+    if is_hung || there == 0 {
+        return;
     }
+    // Windows only notices after 5 seconds that a program hangs, and before that this would
+    // hang with it. So it happens on a thread that may be left behind.
+    let target = number(target);
+    let (done, is_done) = channel();
+    std::thread::spawn(move || {
+        // SAFETY: as above.
+        unsafe {
+            let here = GetCurrentThreadId();
+            if AttachThreadInput(here, there, true).as_bool() {
+                let _ = SetForegroundWindow(handle(target));
+                let _ = AttachThreadInput(here, there, false);
+            }
+        }
+        let _ = done.send(());
+    });
+    let _ = is_done.recv_timeout(Duration::from_secs(1));
 }

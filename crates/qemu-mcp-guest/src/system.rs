@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use qemu_mcp_proto::{Info, VERSION};
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE,
-    SYSTEMTIME,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME,
+    GetLastError, HANDLE, SYSTEMTIME,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -15,12 +15,13 @@ use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGet
 use windows::Win32::System::SystemInformation::{GetTickCount64, SetSystemTime};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetProcessId, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
-    NORMAL_PRIORITY_CLASS, OpenProcessToken, ProcessMemoryPriority, SetPriorityClass, SetProcessInformation,
+    NORMAL_PRIORITY_CLASS, OpenMutexW, OpenProcessToken, ProcessMemoryPriority, SYNCHRONIZATION_SYNCHRONIZE,
+    SetPriorityClass, SetProcessInformation,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::session::{Answer, fault, value};
 
@@ -80,12 +81,15 @@ pub fn prepare_process() {
     std::thread::spawn(own_hash);
 }
 
+/// Every helper holds this until it ends.
+const MUTEX: PCWSTR = w!("Local\\qemu-mcp-guest");
+
 pub fn is_only_instance() -> bool {
     for _ in 0..150 {
         // SAFETY: the name is a constant. The handle is kept on purpose, until the process ends.
         unsafe {
             // Without the rights of the other helper this fails: then there is one as well.
-            if let Ok(mutex) = CreateMutexW(None, false, w!("Local\\qemu-mcp-guest")) {
+            if let Ok(mutex) = CreateMutexW(None, false, MUTEX) {
                 if GetLastError() != ERROR_ALREADY_EXISTS {
                     return true;
                 }
@@ -95,6 +99,14 @@ pub fn is_only_instance() -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     false
+}
+
+pub fn another_instance() -> bool {
+    // SAFETY: the name is a constant.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, MUTEX) }.map(Handle) {
+        Ok(_) => true,
+        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
 }
 
 fn own_hash() -> &'static str {

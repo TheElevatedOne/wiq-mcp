@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use image::RgbImage;
-use qemu_mcp_proto::{FileEntry, OcrLine, Op, Rect, Tree, Window};
+use qemu_mcp_proto::{FileEntry, OcrLine, Op, Rect, Tree, Typed, Window};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -325,7 +325,9 @@ pub async fn keyboard(cx: &Context, args: KeyboardArgs) -> Result<Reply> {
             Via::Auto => vm.guest.helper().await.ok(),
         };
         match helper {
-            Some(helper) => helper.ask::<()>(Op::TypeText { text: text.clone() }).await?,
+            Some(helper) => {
+                helper.ask::<Typed>(Op::TypeText { text: text.clone(), paste: false }).await?;
+            }
             None => type_on_host(&vm, text).await?,
         }
         done.push(format!("Typed {}", count(text.chars().count(), "character")));

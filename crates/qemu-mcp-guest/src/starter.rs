@@ -32,7 +32,7 @@ use crate::group::Group;
 use crate::jobs::{OUTPUT, quiet, quote};
 use crate::session::{fault, fault_with};
 use crate::system::Handle;
-use crate::{environment, launch};
+use crate::{environment, launch, window};
 
 /// The helper with this option and a folder is such a process.
 pub const OPTION: &str = "--start";
@@ -60,30 +60,34 @@ pub enum How {
 pub struct Progress {
     /// 0 if Windows has only passed the work on to a program that was already running.
     pub pid: u32,
+    /// The file name of what this process runs.
+    pub program: String,
     pub exit_code: Option<i32>,
     error: Option<String>,
 }
 
 /// Runs the second process. `group` gets it before it does anything.
 pub fn start(folder: &Path, request: &Request, limited: bool, group: Option<&Group>) -> Result<Handle, Fault> {
+    environment::check(&request.env)?;
     let text = serde_json::to_vec(request).map_err(fault)?;
     std::fs::write(folder.join(REQUEST), text).map_err(fault)?;
     let helper = std::env::current_exe().map_err(fault)?;
     let words = [&helper.to_string_lossy(), OPTION, &folder.to_string_lossy()].map(quote);
     let like_the_desktop = if limited { run_like_the_desktop(&words.join(" "))? } else { None };
-    let Some((process, thread)) = like_the_desktop else {
-        let child = Command::new(helper).arg(OPTION).arg(folder).spawn().map_err(fault)?;
-        let process = Handle::from(child);
-        if let Some(group) = group {
-            group.add(process.0);
+    let (process, thread) = match like_the_desktop {
+        Some((process, thread)) => (process, Some(thread)),
+        None => {
+            let child = Command::new(helper).arg(OPTION).arg(folder).spawn().map_err(fault)?;
+            (Handle::from(child), None)
         }
-        return Ok(process);
     };
     if let Some(group) = group {
         group.add(process.0);
     }
-    // SAFETY: the handle is open.
-    unsafe { ResumeThread(thread.0) };
+    if let Some(thread) = thread {
+        // SAFETY: the handle is open.
+        unsafe { ResumeThread(thread.0) };
+    }
     Ok(process)
 }
 
@@ -192,12 +196,16 @@ fn begin(folder: &Path, tell: &dyn Fn(&Progress)) -> Result<i32, Fault> {
         }
         How::Visible { watch_ms } => (launch::open(&request)?, Some(Duration::from_millis(watch_ms))),
     };
-    let pid = process.as_ref().map_or(0, Handle::pid);
-    tell(&Progress { pid, ..Default::default() });
-    let Some(process) = process else { return Ok(0) };
+    let Some(process) = process else {
+        tell(&Progress::default());
+        return Ok(0);
+    };
+    let mut now = Progress { pid: process.pid(), program: window::program_of(&process), ..Default::default() };
+    tell(&now);
     let Some(code) = process.wait(watch) else { return Ok(0) };
     if watch.is_some() {
-        tell(&Progress { pid, exit_code: Some(code), error: None });
+        now.exit_code = Some(code);
+        tell(&now);
     }
     Ok(code)
 }

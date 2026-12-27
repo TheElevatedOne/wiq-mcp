@@ -1,10 +1,11 @@
 //! Streams between the host and something in the guest.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
 
@@ -14,11 +15,13 @@ use crate::jobs::quiet;
 use crate::session::{Answer, ByteSender, Call, fault, fault_with, value};
 
 pub fn tcp(call: &Call, port: u16) -> Answer {
+    // Windows tries a port on which nobody listens for 2 seconds, although a connection
+    // inside of the guest needs no time.
+    let connect = |ip: IpAddr| TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_secs(1));
     // Some programs only listen on the IPv6 address.
-    let stream =
-        TcpStream::connect(("127.0.0.1", port)).or_else(|e| TcpStream::connect(("::1", port)).map_err(|_| e)).map_err(
-            |e| fault_with(format!("nothing listens on port {port} of the guest: {e}"), "is the program running?"),
-        )?;
+    let stream = connect(Ipv4Addr::LOCALHOST.into())
+        .or_else(|_| connect(Ipv6Addr::LOCALHOST.into()))
+        .map_err(|_| fault_with(format!("nothing listens on port {port} of the guest"), "is the program running?"))?;
     let _ = stream.set_nodelay(true);
     let (reading, closing) = (stream.try_clone().map_err(fault)?, stream.try_clone().map_err(fault)?);
     call.on_cancel(move || drop(closing.shutdown(Shutdown::Both)));
