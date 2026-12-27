@@ -128,6 +128,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p qemu-mcp-guest
 | `vm.<name>.files.read`, `.write` | the project | Folders of the host that may be read or written |
 | `vm.<name>.confirm.actions` | all three | Actions that need your answer |
 | `hooks.before_start` | – | Command that may refuse the start, for example to reserve RAM |
+| `hooks.after_start` | – | Command as soon as the VM runs. Its RAM is in use from then on, so a reservation can shrink |
 | `hooks.renew`, `hooks.after_save` | – | Commands during and after the use of a VM |
 
 A Linux guest over SSH and a plain QEMU process with a QMP socket are in the example. SSH uses the key that you name and

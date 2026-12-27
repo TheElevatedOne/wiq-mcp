@@ -236,6 +236,9 @@ impl Default for Confirm {
 pub struct Hooks {
     /// Shell commands. When this one fails, the VM is not started and its output is the answer.
     pub before_start: Option<String>,
+    /// Runs as soon as the VM runs, before its guest is ready. From here on its RAM is really
+    /// in use, so a reservation that `before_start` made can be replaced by a small one.
+    pub after_start: Option<String>,
     /// Runs every `renew_minutes` while the VM is in use.
     pub renew: Option<String>,
     pub renew_minutes: u64,
@@ -249,6 +252,7 @@ impl Default for Hooks {
     fn default() -> Self {
         Self {
             before_start: None,
+            after_start: None,
             renew: None,
             renew_minutes: 60,
             after_save: None,

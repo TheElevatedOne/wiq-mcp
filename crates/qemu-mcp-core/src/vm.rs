@@ -274,7 +274,7 @@ impl Vm {
             }
             Power::Off { saved } => {
                 resumed = saved;
-                self.power_on(session, saved, progress).await?;
+                let notes = self.power_on(session, saved, progress).await?;
                 lines.push(match saved {
                     true => format!("{} continues from its saved state.", self.name),
                     false => format!(
@@ -282,6 +282,7 @@ impl Vm {
                         self.name
                     ),
                 });
+                lines.extend(notes);
             }
             Power::Other(state) => bail!("{} is in the state \"{state}\". Try again in a moment", self.name),
         }
@@ -294,7 +295,8 @@ impl Vm {
         Ok(lines)
     }
 
-    async fn power_on(self: &Arc<Self>, session: &Session, saved: bool, progress: &Progress) -> Result<()> {
+    /// Returns lines about what went wrong without stopping the start.
+    async fn power_on(self: &Arc<Self>, session: &Session, saved: bool, progress: &Progress) -> Result<Vec<String>> {
         if !saved
             && self.config.lifecycle.start == crate::config::StartMode::Resume
             && self.config.lifecycle.no_saved_state == NoSavedState::Refuse
@@ -328,14 +330,21 @@ impl Vm {
             return Err(e.context(format!("{} could not be started", self.name)));
         }
         let run_id = on(&self.backend, |b| b.run_id()).await?.unwrap_or_default();
-        let mut state = self.state();
-        state.ours = Some(run_id);
-        state.last_renew = Instant::now();
-        state.save_failed = None;
-        state.log = None;
-        drop(state);
+        {
+            let mut state = self.state();
+            state.ours = Some(run_id);
+            state.last_renew = Instant::now();
+            state.save_failed = None;
+            state.log = None;
+        }
         self.remember();
-        Ok(())
+        let mut notes = Vec::new();
+        if let Some(hook) = &hooks.after_start
+            && let Err(e) = hooks::run(hook, session).await
+        {
+            notes.push(format!("The after_start hook failed: {e:#}"));
+        }
+        Ok(notes)
     }
 
     async fn check_ram(&self) -> Result<()> {
