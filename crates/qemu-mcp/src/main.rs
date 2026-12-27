@@ -88,8 +88,7 @@ enum VmCommand {
     /// Start the VM from its saved state and wait until it can be used
     Start {
         /// What for, shown to others who want to use the VM
-        #[arg(default_value = "used from a terminal")]
-        purpose: String,
+        purpose: Option<String>,
     },
     /// Take USB devices back, save the VM and turn it off
     Save,

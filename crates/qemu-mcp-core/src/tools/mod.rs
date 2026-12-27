@@ -281,7 +281,7 @@ impl Context {
     /// The user can take a VM from a session, at a terminal and after a question. Another
     /// session cannot, and gets the usual refusal later.
     async fn take_over(&self, vm: &Vm, what: &str) -> Result<()> {
-        let Some(holder) = vm.other_holder(&self.session).filter(|_| !self.session.lasting) else { return Ok(()) };
+        let Some(holder) = vm.other_holder(&self.session).filter(|_| self.session.person) else { return Ok(()) };
         let purpose = if holder.purpose.is_empty() { "no purpose given" } else { &holder.purpose };
         let who = holder.session.describe();
         if self.ask(format!("{} is in use by {who}: {purpose}. {what}?", vm.name)).await {

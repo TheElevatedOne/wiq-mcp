@@ -202,10 +202,13 @@ pub struct CheckpointArgs {
 }
 
 pub async fn checkpoint(cx: &Context, args: CheckpointArgs) -> Result<Reply> {
-    let vm = match args.action {
-        CheckpointAction::List => cx.any_vm(&args.vm)?,
-        _ => cx.vm(&args.vm)?,
-    };
+    let vm = cx.any_vm(&args.vm)?;
+    if let CheckpointAction::Restore = args.action {
+        cx.take_over(&vm, "Go on anyway").await?;
+    }
+    if !matches!(args.action, CheckpointAction::List) {
+        vm.check_holder(&cx.session)?;
+    }
     if vm.backend.libvirt().is_none() {
         bail!("checkpoints need backend = \"libvirt\"");
     }
@@ -311,7 +314,8 @@ pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
     let vm = cx.any_vm(&args.vm)?;
     cx.take_over(&vm, "Go on anyway").await?;
     let power = on(&vm.backend, |b| b.power()).await?;
-    if vm.state().holder.is_some() || power.is_on() {
+    // Who has not started the VM does not know what is open in it. The user is asked anyway.
+    if vm.state().holder.is_some() || (power.is_on() && !cx.session.person) {
         vm.check_holder(&cx.session)?;
     }
     let starts = vm.starts();

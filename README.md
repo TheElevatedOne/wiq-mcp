@@ -18,6 +18,7 @@ Windows software, clicking through a vendor's app, recording what it sends to a 
 - **Several sessions, one computer** – one session at a time uses a VM. It is saved after 15 minutes without use, or
   60 seconds after its session has ended, and it is not started when too little RAM is free.
 - **Asks before it destroys** – cutting the power, restoring a checkpoint and discarding a saved state need your answer.
+- **You come first** – `qemu-mcp vm save` in a terminal takes the VM from the session that has it, after one question.
 
 | Part | File | Use it for |
 | --- | --- | --- |
@@ -94,6 +95,8 @@ cargo build --release --target x86_64-pc-windows-gnu -p qemu-mcp-guest
    qemu-mcp vm save
    ```
 
+   Every command has `--help` and `--json`. Its exit code is 0 only if it worked.
+
 `skill/qemu-mcp` is a Claude skill with recipes. Copy or link it into `~/.claude/skills`.
 
 ## Tools
@@ -129,10 +132,14 @@ cargo build --release --target x86_64-pc-windows-gnu -p qemu-mcp-guest
 | `vm.<name>.confirm.actions` | all three | Actions that need your answer |
 | `hooks.before_start` | – | Command that may refuse the start, for example to reserve RAM |
 | `hooks.after_start` | – | Command as soon as the VM runs. Its RAM is in use from then on, so a reservation can shrink |
-| `hooks.renew`, `hooks.after_save` | – | Commands during and after the use of a VM |
+| `hooks.renew` | – | Command every hour of use, and when a session takes over a running VM |
+| `hooks.after_save` | – | Command after the use of a VM, for every session that another hook has run for |
 
 A Linux guest over SSH and a plain QEMU process with a QMP socket are in the example. SSH uses the key that you name and
 its own list of known hosts; `~/.ssh` is not touched.
+
+Hooks run in the folder of the session, for at most 60 seconds each. A VM that is in use keeps the config it was started
+with; a change of the file counts after the next save.
 
 Logs of every action, with screenshots, are in `~/.local/state/qemu-mcp/runs`. The last 20 runs are kept.
 
@@ -168,6 +175,9 @@ sudo udevadm control --reload && sudo modprobe usbmon
 
 ## Known limits
 
+- Shutting the computer down while a VM runs cuts the power of the VM. To have it saved instead, set `ON_SHUTDOWN=suspend`
+  and `ON_BOOT=ignore` in `/etc/conf.d/libvirt-guests` (other distributions: `/etc/default` or `/etc/sysconfig`) and
+  enable `libvirt-guests.service`. When you only log out, qemu-mcp saves the VM.
 - The virtual keyboard knows the US layout only. Text typed through the helper can hold any character.
 - Checkpoints are external snapshots: each one adds files next to the disk, as large as the VM's memory.
 - The QMP backend offers screen, mouse, keyboard, USB and pausing, nothing inside the guest.
