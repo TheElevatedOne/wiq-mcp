@@ -5,6 +5,7 @@ mod qmp;
 
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use image::RgbImage;
@@ -109,7 +110,7 @@ pub trait Backend: Send + Sync {
     fn power_off(&self) -> Result<()>;
     fn discard_saved_state(&self) -> Result<()>;
     fn screenshot(&self) -> Result<RgbImage>;
-    /// Linux key codes, pressed together.
+    /// Linux key codes, pressed together. Returns when they are released again.
     fn keys(&self, codes: &[u16], hold_ms: u32) -> Result<()>;
     /// A raw QMP command. Returns the content of `return`.
     fn monitor(&self, command: &str, arguments: Value) -> Result<Value>;
@@ -172,6 +173,12 @@ pub async fn on<T: Send + 'static>(
 ) -> Result<T> {
     let backend = backend.clone();
     tokio::task::spawn_blocking(move || call(backend.as_ref())).await?
+}
+
+/// QEMU answers at once and then presses and releases the keys one by one, with `hold_ms` after
+/// each step. It drops keys without a word if too many are waiting, so nobody may be faster.
+fn wait_for_release(codes: &[u16], hold_ms: u32) {
+    std::thread::sleep(Duration::from_millis(2 * codes.len() as u64 * u64::from(hold_ms)));
 }
 
 /// Takes `return` out of a QMP or agent answer.
