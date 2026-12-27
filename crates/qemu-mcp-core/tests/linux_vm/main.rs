@@ -5,7 +5,9 @@ mod agent;
 mod channel;
 mod checkpoint;
 mod input;
+mod network;
 mod power;
+mod qmp;
 mod screen;
 mod ssh;
 
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use qemu_mcp_core::backend::{self, Power, on};
-use qemu_mcp_core::config::Config;
+use qemu_mcp_core::config::{BackendKind, Config};
 use qemu_mcp_core::guest::Guest;
 use qemu_mcp_core::guest::agent::Agent;
 use qemu_mcp_proto::FileEntry;
@@ -55,12 +57,17 @@ async fn wait_for(what: &str, limit: Duration, is_so: impl AsyncFn() -> bool) ->
     Ok(begin.elapsed())
 }
 
-/// A shell command through the guest agent, the way in that does not depend on the helper.
+/// A shell command through the guest agent, the way in that does not depend on the helper. A
+/// plain QEMU has none, so there it goes over ssh.
 async fn sh(guest: &Guest, command: &str) -> Result<String> {
-    let args = ["-c".to_owned(), command.to_owned()];
-    let agent = Agent(guest.backend.clone());
-    let output = tokio::time::timeout(Duration::from_secs(120), agent.exec("/bin/sh", &args)).await;
-    output.context("no end after two minutes")??.ok(command).with_context(|| format!("in the guest: {command}"))
+    let work = async {
+        if guest.config.backend == BackendKind::Qmp {
+            return guest.ssh().output(command).await;
+        }
+        Agent(guest.backend.clone()).exec("/bin/sh", &["-c".to_owned(), command.to_owned()]).await
+    };
+    let output = tokio::time::timeout(Duration::from_secs(120), work).await.context("no end after two minutes")??;
+    output.ok(command).with_context(|| format!("in the guest: {command}"))
 }
 
 /// Bytes that nobody can guess or compress.

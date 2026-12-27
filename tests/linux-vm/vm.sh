@@ -122,6 +122,13 @@ uri = "qemu:///session"
 domain = "qemu-mcp-test-bios"
 os = "linux"
 guest = { channel = "ssh", user = "root", key = "$short/key", host = "127.0.0.1", port = 20022 }
+
+# A QEMU that the test starts itself.
+[vm.plain]
+backend = "qmp"
+socket = "$short/plain.qmp"
+os = "linux"
+guest = { channel = "ssh", user = "root", key = "$short/key", host = "127.0.0.1", port = 20024 }
 END
 }
 
@@ -131,7 +138,10 @@ case ${1:-} in
         write_config
         for name in "${VMS[@]}"; do define "$name"; done
         ;;
-    reset) for name in "${VMS[@]}"; do define "$name"; done ;;
+    reset)
+        write_config
+        for name in "${VMS[@]}"; do define "$name"; done
+        ;;
     test)
         in_test_env cargo test --locked --manifest-path "$root/Cargo.toml" -p qemu-mcp-core --test linux_vm -- \
             --ignored --test-threads=1 --nocapture "${@:2}"

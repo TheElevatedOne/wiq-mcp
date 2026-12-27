@@ -13,7 +13,7 @@ use qemu_mcp_proto::Rect;
 use crate::{running, sh, spread};
 
 /// Paints in the guest and takes a picture from outside.
-async fn picture_of(guest: &Guest, kind: &str) -> Result<RgbImage> {
+pub async fn picture_of(guest: &Guest, kind: &str) -> Result<RgbImage> {
     // The console draws its cursor over everything.
     sh(guest, "printf '\\033[?25l' > /dev/tty1; chvt 1; echo 0 > /sys/class/graphics/fbcon/cursor_blink").await?;
     let size = sh(guest, &format!("qemu-mcp-test-helper paint {kind}")).await?;
