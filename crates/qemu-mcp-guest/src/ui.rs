@@ -3,7 +3,7 @@
 //! All of it happens on one thread that also keeps the elements behind the references. A
 //! program that hangs can block that thread; then a new one takes over.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -33,6 +33,10 @@ const ONE_ANSWER: u32 = 5000;
 
 /// More levels than any program has, and few enough for the stack.
 const DEEPEST: u32 = 200;
+
+/// So many controls keep their references. A click by name looks for controls as well, and
+/// must not end the references of the last tree.
+const KNOWN: usize = 5000;
 
 /// All that `describe` needs. It comes with one call per control instead of one for each.
 const PROPERTIES: [UIProperty; 23] = [
@@ -68,9 +72,8 @@ struct Worker {
     automation: UIAutomation,
     walker: UITreeWalker,
     request: UICacheRequest,
-    known: HashMap<String, UIElement>,
-    /// The window to which they belong.
-    window: i64,
+    /// The controls behind the references, with the windows to which they belong.
+    known: BTreeMap<u32, (UIElement, i64)>,
     next: u32,
 }
 
@@ -90,14 +93,17 @@ impl Worker {
         for property in PROPERTIES {
             request.add_property(property)?;
         }
-        Ok(Self { automation, walker, request, known: HashMap::new(), window: 0, next: 1 })
+        Ok(Self { automation, walker, request, known: BTreeMap::new(), next: 1 })
     }
 
-    fn remember(&mut self, element: UIElement) -> String {
-        let reference = format!("@e{}", self.next);
+    fn remember(&mut self, element: UIElement, window: i64) -> String {
+        let number = self.next;
         self.next += 1;
-        self.known.insert(reference.clone(), element);
-        reference
+        self.known.insert(number, (element, window));
+        if self.known.len() > KNOWN {
+            self.known.pop_first();
+        }
+        format!("@e{number}")
     }
 }
 
@@ -161,11 +167,9 @@ pub fn tree(hwnd: i64, depth: u32, filter: Option<String>, max: usize) -> Answer
         let deadline = Instant::now() + PATIENCE - 2 * Duration::from_millis(ONE_ANSWER.into());
         let root = worker.automation.element_from_handle(Handle::from(hwnd as isize)).map_err(explain)?;
         let root = root.build_updated_cache(&worker.request).map_err(explain)?;
-        // Old references end here: they belong to a picture of the window that is outdated.
-        worker.known.clear();
-        worker.window = hwnd;
         let mut search = Search {
             worker,
+            window: hwnd,
             depth: depth.min(DEEPEST),
             max,
             filter: filter.map(|f| f.to_lowercase()),
@@ -179,6 +183,7 @@ pub fn tree(hwnd: i64, depth: u32, filter: Option<String>, max: usize) -> Answer
 
 struct Search<'a> {
     worker: &'a mut Worker,
+    window: i64,
     depth: u32,
     max: usize,
     filter: Option<String>,
@@ -207,7 +212,7 @@ impl Search<'_> {
             };
             if shown {
                 node.level = if self.filter.is_some() { 0 } else { level };
-                node.reference = self.worker.remember(element.clone());
+                node.reference = self.worker.remember(element.clone(), self.window);
                 self.tree.nodes.push(node);
                 below = level + 1;
             }
@@ -331,16 +336,17 @@ fn describe(element: &UIElement) -> Option<Node> {
 pub fn act(reference: String, act: UiAct, text: Option<String>) -> Answer {
     on_worker(move |worker| {
         let reference = format!("@{}", reference.trim_start_matches('@'));
-        let Some(element) = worker.known.get(&reference).cloned() else {
+        let number = reference.trim_start_matches("@e").parse().unwrap_or(0);
+        let Some((element, window)) = worker.known.get(&number) else {
             return Err(fault_with(format!("{reference} is unknown or outdated"), "call ui_tree again"));
         };
         let now = || element.build_updated_cache(&worker.request);
         now().map_err(explain)?;
         if act == UiAct::Focus {
             // A control in a window behind others would not get what is typed.
-            window::bring_to_front(worker.window);
+            window::bring_to_front(*window);
         }
-        perform(&element, act, text.as_deref())?;
+        perform(element, act, text.as_deref())?;
         std::thread::sleep(Duration::from_millis(150));
         // Pressing "Close" removes the button as well.
         let mut node = now().ok().as_ref().and_then(describe).unwrap_or(Node {
