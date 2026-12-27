@@ -275,8 +275,9 @@ impl Client {
         Ok(Some(Self { outgoing, pending, next: AtomicU64::new(1), older, says_begun: built > 0 }))
     }
 
+    /// Whether a call can still be made. The calls end a moment before the queue is closed.
     pub fn is_alive(&self) -> bool {
-        !self.outgoing.is_closed()
+        lock(&self.pending).is_some()
     }
 
     /// Waits until the daemon has ended.
@@ -382,10 +383,12 @@ async fn send(write: &mut (impl AsyncWriteExt + Unpin), message: &ToDaemon) -> R
 
 /// Connects, or gives nothing if no daemon is there.
 async fn dial() -> Result<Option<UnixStream>> {
+    // Reset: a daemon was there and is ending in this very moment.
+    const NOBODY: [ErrorKind; 3] = [ErrorKind::NotFound, ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset];
     let path = socket_path();
     match UnixStream::connect(&path).await {
         Ok(stream) => Ok(Some(stream)),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+        Err(e) if NOBODY.contains(&e.kind()) => Ok(None),
         Err(e) => Err(e).with_context(|| format!("cannot reach the daemon at {}", path.display())),
     }
 }
@@ -497,6 +500,16 @@ mod tests {
         assert!(!is_newer(("0.1.0", 5), ("0.1.0", 5)));
         assert!(!is_newer(("0.1.0", 9), ("0.2.0", 5)));
         assert!(built() > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn a_connection_is_dead_as_soon_as_its_calls_are() {
+        let (outgoing, _queue) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let client = Client { outgoing, pending, next: AtomicU64::new(1), older: None, says_begun: true };
+        assert!(client.is_alive() && client.call("vm_status", Value::Null).is_ok());
+        lock(&client.pending).take();
+        assert!(!client.is_alive() && client.call("vm_status", Value::Null).is_err_and(|e| e.is::<NotBegun>()));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! tools come from the table in the core, calls go to the daemon.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,6 +54,10 @@ before changing them, change them only if the task asks for it, and restore them
 const CONSENT: Duration = Duration::from_secs(590);
 
 pub async fn run() -> Result<()> {
+    if std::io::stdin().is_terminal() {
+        eprintln!("This is for Claude Code, which starts it by itself after this command:");
+        eprintln!("claude mcp add --scope user qemu-mcp -- qemu-mcp serve");
+    }
     let link = Arc::new(Link::default());
     tokio::spawn(stay_connected(link.clone()));
     let service = Server::new(link).serve(rmcp::transport::stdio()).await?;

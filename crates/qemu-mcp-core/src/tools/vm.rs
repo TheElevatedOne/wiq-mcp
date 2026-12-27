@@ -20,6 +20,7 @@ pub struct StatusArgs {
 
 pub async fn status(cx: &Context, args: StatusArgs) -> Result<Reply> {
     let mut text = format!("RAM available on the host: {}\n", human_size(available_ram().unwrap_or(0)));
+    let only_one = args.vm.is_some();
     let names = match args.vm {
         Some(name) => vec![name],
         None => {
@@ -40,21 +41,24 @@ pub async fn status(cx: &Context, args: StatusArgs) -> Result<Reply> {
         bail!("the config has no VM yet: {}", crate::config::Config::path().display());
     }
     for name in names {
-        let vm = cx.daemon.vm(Some(&name))?;
-        text += &match describe(cx, &vm).await {
-            Ok(text) => text,
-            Err(e) => format!("\n{name}: {e:#}\n"),
-        };
+        match cx.daemon.vm(Some(&name)) {
+            Ok(vm) => text += &describe(cx, &vm).await,
+            Err(e) if only_one => return Err(e),
+            Err(e) => text += &format!("\n{name}: {e:#}\n"),
+        }
     }
     Ok(Reply::text(text))
 }
 
-async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
-    let power = on(&vm.backend, |b| b.power()).await?;
-    let mut text = format!("\n{}: {power}", vm.name);
-    if let Some(bytes) = on(&vm.backend, |b| b.memory_bytes()).await? {
-        text += &format!(", {} RAM", human_size(bytes));
-    }
+async fn describe(cx: &Context, vm: &Vm) -> String {
+    // Without an answer from the hypervisor it still matters who uses the VM.
+    let (mut text, is_on) = match vm.ask(|b| Ok((b.power()?, b.memory_bytes()?))).await {
+        Ok((power, bytes)) => {
+            let memory = bytes.map(|b| format!(", {} RAM", human_size(b))).unwrap_or_default();
+            (format!("\n{}: {power}{memory}", vm.name), power.is_on())
+        }
+        Err(e) => (format!("\n{}: {e:#}", vm.name), vm.in_use()),
+    };
     if vm.is_starting_or_saving() {
         text += ", being started or saved right now";
     }
@@ -66,14 +70,14 @@ async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
         Some(holder) => {
             let who =
                 if holder.session.id == cx.session.id { "this session".into() } else { holder.session.describe() };
-            let minutes = (chrono::Utc::now().timestamp() - holder.since) / 60;
+            let minutes = holder.minutes();
             text += &format!("  used by {who} for {minutes} min: {}\n", holder.purpose);
         }
-        None if power.is_on() && state.ours.is_none() => text += "  nobody here uses it; somebody else started it\n",
+        None if is_on && state.ours.is_none() => text += "  nobody here uses it; somebody else started it\n",
         None => text += "  free\n",
     }
-    if !power.is_on() {
-        return Ok(text);
+    if !is_on {
+        return text;
     }
     if let Some((at, error)) = &state.save_failed {
         text += &format!("  the last save failed {} min ago: {error}\n", at.elapsed().as_secs() / 60);
@@ -101,7 +105,7 @@ async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
     if let Some(log) = &state.log {
         text += &format!("  log of this run: {}\n", log.dir.display());
     }
-    Ok(text)
+    text
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -171,7 +175,7 @@ pub struct PauseArgs {
 pub async fn pause(cx: &Context, args: PauseArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
     let freeze = args.on;
-    on(&vm.backend, move |b| b.pause(freeze)).await?;
+    vm.ask(move |b| b.pause(freeze)).await?;
     if freeze {
         return Ok(Reply::text("Paused. Other tools do not work until vm_pause with on=false."));
     }
@@ -284,7 +288,7 @@ pub async fn network(cx: &Context, args: NetworkArgs) -> Result<Reply> {
         bail!("this VM is reached over its network, so it cannot be turned off");
     }
     let up = args.on;
-    on(&vm.backend, move |b| b.set_network(up)).await?;
+    vm.ask(move |b| b.set_network(up)).await?;
     Ok(Reply::text(if up {
         "The network cable is plugged in."
     } else {
@@ -313,7 +317,7 @@ pub struct PowerArgs {
 pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
     let vm = cx.any_vm(&args.vm)?;
     cx.take_over(&vm, "Go on anyway").await?;
-    let power = on(&vm.backend, |b| b.power()).await?;
+    let power = vm.ask(|b| b.power()).await?;
     // Who has not started the VM does not know what is open in it. The user is asked anyway.
     if vm.state().holder.is_some() || (power.is_on() && !cx.session.person) {
         vm.check_holder(&cx.session)?;
@@ -347,7 +351,7 @@ pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
 
 /// A VM that this program did not start belongs to the user, with everything open in it.
 async fn ask_for_foreign(cx: &Context, vm: &Vm, what: &str) -> Result<()> {
-    if vm.is_our_run().await? || !on(&vm.backend, |b| b.power()).await?.is_on() {
+    if vm.is_our_run().await? || !vm.ask(|b| b.power()).await?.is_on() {
         return Ok(());
     }
     let question = format!("{what} the virtual machine {}? It was started by somebody else, not by qemu-mcp.", vm.name);

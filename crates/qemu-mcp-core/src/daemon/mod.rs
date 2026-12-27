@@ -34,10 +34,11 @@ use crate::vm::{self, Vm};
 
 /// The daemon ends after this long without a VM in use.
 const LINGER: Duration = Duration::from_secs(300);
-/// A start or a save gets this long when the daemon has to end. systemd kills it after 90 s.
+/// A start or a save gets this long when the daemon has to end. systemd kills it after 95 s.
 const LAST_WORK: Duration = Duration::from_secs(85);
-/// And calls that are running get this long after it.
-const LAST_CALLS: Duration = Duration::from_secs(5);
+/// And calls that are running get this long after it. A start ends with a picture of a screen
+/// that stands still, which alone can take 4 s.
+const LAST_CALLS: Duration = Duration::from_secs(10);
 
 pub struct Daemon {
     config: Mutex<Option<(Option<SystemTime>, Arc<Config>)>>,
@@ -112,6 +113,12 @@ impl Daemon {
             && (vm.in_use() || Arc::strong_count(vm) > 1 || Arc::ptr_eq(&vm.global, &config))
         {
             return Ok(vm.clone());
+        }
+        // The config may have given a running VM another name.
+        let machine = vm_config.machine(&name);
+        let twin = vms.values().find(|vm| vm.name != name && vm.config.machine(&vm.name) == machine && vm.in_use());
+        if let Some(twin) = twin {
+            bail!("{name} is the same virtual machine as {}, which is still in use under that name", twin.name);
         }
         let vm = Vm::new(name.clone(), vm_config, config)?;
         vms.insert(name, vm.clone());
@@ -210,7 +217,7 @@ pub async fn run() -> Result<()> {
     // instead of starting the next daemon beside this one.
     daemon.ending.store(true, Ordering::Release);
     let mut last_saves = JoinSet::new();
-    if user_leaves().await {
+    if daemon.busy() && user_leaves().await {
         for vm in daemon.vms() {
             last_saves.spawn(async move { vm.save_for_good().await });
         }
@@ -288,7 +295,10 @@ async fn watch_usb(daemon: Arc<Daemon>) {
                 HotplugEvent::Connected(info) => Some(Device::from_info(info)),
                 HotplugEvent::Disconnected(_) => None,
             };
-            tokio::spawn(async move { vm.usb_event(arrived).await });
+            // One after another, in the order in which they happened.
+            if tokio::time::timeout(Duration::from_secs(30), vm.usb_event(arrived)).await.is_err() {
+                eprintln!("{}: a USB device could not be handed over within 30 s", vm.name);
+            }
         }
     }
 }

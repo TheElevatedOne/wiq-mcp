@@ -336,8 +336,8 @@ impl Defaults {
 }
 
 impl VmConfig {
-    /// What the backend works on.
-    fn machine(&self, name: &str) -> String {
+    /// What the backend works on, for a section with this name.
+    pub fn machine(&self, name: &str) -> String {
         match self.backend {
             BackendKind::Libvirt => format!("{} {}", self.uri(), self.domain.as_deref().unwrap_or(name)),
             BackendKind::Qmp => self.socket.clone().unwrap_or_default(),
