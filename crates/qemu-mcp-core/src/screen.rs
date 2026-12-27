@@ -96,15 +96,32 @@ pub fn difference(a: &RgbImage, b: &RgbImage) -> f64 {
     if a.dimensions() != b.dimensions() {
         return 1.0;
     }
-    let changed = a
-        .as_raw()
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(b.as_raw().as_chunks::<3>().0)
-        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 8))
-        .count();
-    changed as f64 / (f64::from(a.width()) * f64::from(a.height())).max(1.0)
+    changed_pixels(a, b).count() as f64 / (f64::from(a.width()) * f64::from(a.height())).max(1.0)
+}
+
+/// Where two pictures of the same size differ noticeably, row by row.
+fn changed_pixels(a: &RgbImage, b: &RgbImage) -> impl Iterator<Item = (i32, i32)> {
+    let width = a.width().max(1) as usize;
+    let pairs = a.as_raw().as_chunks::<3>().0.iter().zip(b.as_raw().as_chunks::<3>().0);
+    pairs
+        .enumerate()
+        .filter(|(_, (p, q))| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 8))
+        .map(move |(at, _)| ((at % width) as i32, (at / width) as i32))
+}
+
+/// The part of the screen with all differences between two pictures of the same size, and a
+/// little around it.
+pub fn changed_area(a: &RgbImage, b: &RgbImage) -> Option<Rect> {
+    const AROUND: i32 = 40;
+    let mut found: Option<[i32; 4]> = None;
+    for (x, y) in changed_pixels(a, b) {
+        let [left, top, right, bottom] = found.unwrap_or([x, y, x, y]);
+        found = Some([left.min(x), top.min(y), right.max(x), bottom.max(y)]);
+    }
+    let [left, top, right, bottom] = found?;
+    let (w, h) = (right - left + 1 + 2 * AROUND, bottom - top + 1 + 2 * AROUND);
+    let full = Rect { x: 0, y: 0, w: a.width() as i32, h: a.height() as i32 };
+    clip(Rect { x: left - AROUND, y: top - AROUND, w, h }, full).ok()
 }
 
 /// Whether the screen shows nothing, as during a boot or with the display asleep.
@@ -147,5 +164,9 @@ mod tests {
         assert!(is_blank(&a));
         b.put_pixel(0, 0, image::Rgb([255, 255, 255]));
         assert!((difference(&a, &b) - 0.0001).abs() < 1e-9);
+        assert_eq!(changed_area(&a, &a), None);
+        assert_eq!(changed_area(&a, &b), Some(Rect { x: 0, y: 0, w: 41, h: 41 }));
+        b.put_pixel(70, 50, image::Rgb([255, 255, 255]));
+        assert_eq!(changed_area(&a, &b), Some(Rect { x: 0, y: 0, w: 100, h: 91 }));
     }
 }

@@ -13,7 +13,7 @@ use crate::backend::{Button, Pointer};
 use crate::config::Screen;
 use crate::input;
 use crate::reply::{Reply, from_guest, hinted};
-use crate::screen::{View, difference, is_blank, render};
+use crate::screen::{View, changed_area, difference, is_blank, render};
 use crate::vm::Vm;
 
 #[derive(Deserialize, JsonSchema)]
@@ -46,7 +46,14 @@ pub async fn screenshot(cx: &Context, args: ScreenshotArgs) -> Result<Reply> {
             && area.is_none_or(|a| a == view.area)
             && difference(last, &picture) < 0.0005
         {
-            return Ok(Reply::text("The screen is unchanged."));
+            // A letter or a tick in a box is as small as a cursor that blinks.
+            return Ok(Reply::text(match changed_area(last, &picture) {
+                None => "The screen is unchanged.".to_owned(),
+                Some(Rect { x, y, w, h }) => format!(
+                    "The screen is unchanged, except for a few pixels in the region [{x}, {y}, {w}, {h}]. \
+                     Take a screenshot of that region to see them."
+                ),
+            }));
         }
     }
     let reply = show(cx, &vm, picture.clone(), area)?;
