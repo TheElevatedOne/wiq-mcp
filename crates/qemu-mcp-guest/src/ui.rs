@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,6 @@ struct Worker {
     request: UICacheRequest,
     /// The controls behind the references, with the windows to which they belong.
     known: BTreeMap<u32, (UIElement, i64)>,
-    next: u32,
 }
 
 impl Worker {
@@ -93,12 +93,13 @@ impl Worker {
         for property in PROPERTIES {
             request.add_property(property)?;
         }
-        Ok(Self { automation, walker, request, known: BTreeMap::new(), next: 1 })
+        Ok(Self { automation, walker, request, known: BTreeMap::new() })
     }
 
     fn remember(&mut self, element: UIElement, window: i64) -> String {
-        let number = self.next;
-        self.next += 1;
+        // A reference must not come again for another control, also not from the next worker.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         self.known.insert(number, (element, window));
         if self.known.len() > KNOWN {
             self.known.pop_first();
@@ -133,6 +134,9 @@ fn start_worker() -> Queue {
     std::thread::spawn(move || {
         let mut worker = Worker::new();
         while let Ok((work, reply)) = queue.recv() {
+            if worker.is_err() {
+                worker = Worker::new();
+            }
             let _ = reply.send(match &mut worker {
                 Ok(worker) => work(worker),
                 Err(e) => Err(fault(format!("UI Automation is not available: {e}"))),
