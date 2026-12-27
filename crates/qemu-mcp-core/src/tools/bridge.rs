@@ -211,7 +211,8 @@ enum GuestMcpAction {
 #[serde(deny_unknown_fields)]
 pub struct GuestMcpArgs {
     vm: Option<String>,
-    action: GuestMcpAction,
+    /// start if program is given, call if tool is given, else tools.
+    action: Option<GuestMcpAction>,
     /// Your name for the server.
     server: String,
     /// For start: the program in the guest.
@@ -229,13 +230,18 @@ pub struct GuestMcpArgs {
 
 pub async fn guest_mcp(cx: &Context, args: GuestMcpArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
-    if let GuestMcpAction::Start = args.action {
+    let action = args.action.unwrap_or(match (&args.program, &args.tool) {
+        (Some(_), _) => GuestMcpAction::Start,
+        (None, Some(_)) => GuestMcpAction::Call,
+        (None, None) => GuestMcpAction::Tools,
+    });
+    if let GuestMcpAction::Start = action {
         let Some(program) = args.program else { bail!("name the program of the server") };
         let pipe = Pipe::start(&vm, program, args.args, args.cwd).await?;
         vm.state().pipes.insert(args.server.clone(), pipe.clone());
         return tools_of(&args.server, &pipe).await;
     }
-    if let GuestMcpAction::Stop = args.action {
+    if let GuestMcpAction::Stop = action {
         let stopped = vm.state().pipes.remove(&args.server).is_some();
         return Ok(Reply::text(if stopped { "Stopped." } else { "This server was not running." }));
     }
@@ -243,7 +249,7 @@ pub async fn guest_mcp(cx: &Context, args: GuestMcpArgs) -> Result<Reply> {
     let Some(pipe) = pipe else {
         return Err(hinted(format!("no server \"{}\" is running", args.server), "call guest_mcp with action=start"));
     };
-    if let GuestMcpAction::Tools = args.action {
+    if let GuestMcpAction::Tools = action {
         return tools_of(&args.server, &pipe).await;
     }
     let Some(tool) = args.tool else { bail!("name the tool") };
@@ -279,7 +285,7 @@ async fn tools_of(server: &str, pipe: &Pipe) -> Result<Reply> {
             format!(
                 "{}: {}\n  arguments: {arguments}",
                 t["name"].as_str().unwrap_or("?"),
-                crate::guest::tail(text, 500)
+                crate::reply::head(text, 500)
             )
         })
         .collect();

@@ -9,8 +9,8 @@ use serde::Deserialize;
 
 use super::Context;
 use crate::config::Os;
-use crate::guest::{Remote, RunAs, Script, ssh, tail};
-use crate::reply::{Reply, from_guest, hinted, human_size};
+use crate::guest::{Remote, RunAs, Script, ssh};
+use crate::reply::{Reply, from_guest, head, hinted, human_size};
 use crate::vm::{Job, Vm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -55,7 +55,7 @@ pub async fn run(cx: &Context, args: RunArgs) -> Result<Reply> {
 /// Starts a command as a job and returns its output if it ends in time.
 async fn run_job(cx: &Context, vm: &Arc<Vm>, script: Script, title: &str, limit: Duration) -> Result<Reply> {
     let remote = vm.guest.start(script).await?;
-    let command = tail(title.lines().next().unwrap_or_default(), 100);
+    let command = head(title.lines().next().unwrap_or_default(), 100);
     let number = {
         let mut state = vm.state();
         let number = state.next_job;
