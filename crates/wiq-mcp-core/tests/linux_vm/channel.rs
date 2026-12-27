@@ -79,7 +79,7 @@ async fn large_files_go_both_ways_at_once() -> Result<()> {
 /// Stops the helper in the guest without ending it, as if the guest was too busy.
 async fn freeze(guest: &Guest, on: bool) -> Result<()> {
     let signal = if on { "STOP" } else { "CONT" };
-    sh(guest, &format!("pkill -{signal} -x wiq-mcp-test-h")).await.map(drop)
+    sh(guest, &format!("pkill -{signal} -x wiq-mcp-test-he")).await.map(drop)
 }
 
 /// A file that never ends, and how much of it was read.
@@ -198,7 +198,7 @@ async fn a_helper_that_starts_anew_is_found_again() -> Result<()> {
         waiting.ask::<Value>(Op::FileRead { path: "/dev/zero".into(), offset: 0, max: None }).await
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    sh(&guest, "pkill -KILL -x wiq-mcp-test-h").await?;
+    sh(&guest, "pkill -KILL -x wiq-mcp-test-he").await?;
     let begin = Instant::now();
     let error = tokio::time::timeout(Duration::from_secs(5), lost).await??.unwrap_err();
     println!("the old request ended after {:?}: {error:#}", begin.elapsed());
