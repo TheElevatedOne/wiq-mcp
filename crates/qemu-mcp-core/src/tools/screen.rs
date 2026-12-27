@@ -613,7 +613,12 @@ pub async fn batch(cx: &Context, args: BatchArgs) -> Result<Reply> {
         if let Some(vm) = &args.vm {
             tool_args.entry("vm").or_insert_with(|| vm.clone().into());
         }
-        let reply = Box::pin(super::call(&inner, &action.tool, Value::Object(tool_args))).await;
+        let tool_args = Value::Object(tool_args);
+        let reply = if super::survives_its_caller(&action.tool) {
+            super::detached(&inner, &action.tool, tool_args).await
+        } else {
+            Box::pin(super::call(&inner, &action.tool, tool_args)).await
+        };
         answer = answer.and_text(format!("[{number}/{total}] {}", action.tool));
         answer.blocks.extend(reply.blocks);
         if reply.failed {

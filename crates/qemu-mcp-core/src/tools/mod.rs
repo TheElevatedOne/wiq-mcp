@@ -228,6 +228,14 @@ pub async fn call(cx: &Context, name: &str, args: Value) -> Reply {
     reply
 }
 
+/// Runs a tool to its end, even if the batch that contains it is cancelled.
+async fn detached(cx: &Context, name: &str, args: Value) -> Reply {
+    fn start(cx: Context, name: String, args: Value) -> tokio::task::JoinHandle<Reply> {
+        tokio::spawn(async move { call(&cx, &name, args).await })
+    }
+    start(cx.clone(), name.to_owned(), args).await.unwrap_or_else(|e| Reply::failure(&e.into()))
+}
+
 /// Moves the middle of long texts into a file.
 fn shorten(reply: &mut Reply, max: usize, keep: impl Fn(&str) -> Result<PathBuf>) {
     for block in &mut reply.blocks {

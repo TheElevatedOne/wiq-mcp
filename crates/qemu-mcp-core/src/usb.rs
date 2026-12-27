@@ -155,12 +155,15 @@ impl Vm {
         let mut lines = Vec::new();
         for attachment in taken {
             let what = format!("{} {}", attachment.device.id(), attachment.device.name);
-            let Some(address) = attachment.address else {
+            let Some(address) = attachment.address.clone() else {
                 lines.push(format!("{what}: was not on the bus"));
                 continue;
             };
             if let Err(e) = on(&self.backend, move |b| b.usb_detach(&address)).await {
                 lines.push(format!("{what}: could not be detached: {e:#}"));
+                // It is still in the VM, and the next attempt has to know it.
+                self.state().usb.push(attachment);
+                self.usb_changed();
                 continue;
             }
             lines.push(match back_on_linux(&attachment.device).await {
