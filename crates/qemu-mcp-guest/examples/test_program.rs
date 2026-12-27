@@ -16,6 +16,8 @@ fn main() {
         ["deaf", port] => deaf(port.parse().unwrap()),
         ["window", title, file] => window::show(title, file),
         ["hang", title] => window::hang(title),
+        ["hand", title, new_title] => window::hand_over(title, new_title),
+        ["/run", "/tn", qemu_mcp_proto::TASK_NAME] => run_the_task(),
         other => panic!("unknown: {other:?}"),
     }
 }
@@ -83,6 +85,14 @@ fn lock(file: &str, ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
+/// What the Task Scheduler does with the task of the helper.
+#[cfg(windows)]
+fn run_the_task() {
+    let helper = format!(r"{}\qemu-mcp-guest.exe", qemu_mcp_proto::GUEST_DIR);
+    let started = std::process::Command::new(helper).env("QEMU_MCP_STARTED_BY", "task").spawn();
+    println!("{started:?}");
+}
+
 /// Every connection gets back what it sends, and a word at the end.
 #[cfg(windows)]
 fn serve(port: u16) {
@@ -118,9 +128,10 @@ mod window {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         BS_AUTOCHECKBOX, CreateWindowExW, DefWindowProcW, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE,
-        GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, MSG, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY,
-        WM_SETFOCUS, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+        FindWindowW, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, MSG, PostQuitMessage, RegisterClassW,
+        SendMessageW, SetForegroundWindow, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+        WM_DESTROY, WM_SETFOCUS, WM_SETTEXT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+        WS_VISIBLE,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -215,6 +226,15 @@ mod window {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+        }
+    }
+
+    /// What a program does that only runs once: the first one shows the document.
+    pub fn hand_over(title: &str, new_title: &str) {
+        let text = HSTRING::from(new_title);
+        unsafe {
+            let first = FindWindowW(w!("qemu-mcp test"), &HSTRING::from(title)).unwrap();
+            SendMessageW(first, WM_SETTEXT, None, Some(LPARAM(text.as_ptr() as isize)));
         }
     }
 

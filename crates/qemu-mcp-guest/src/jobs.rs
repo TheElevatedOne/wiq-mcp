@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,9 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qemu_mcp_proto::{Fault, GUEST_DIR, JobInfo, Shell, script_command, windows_script};
-use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows::core::HSTRING;
 
 use crate::environment;
 use crate::group::Group;
@@ -113,41 +110,8 @@ pub fn start(
     env: BTreeMap<String, String>,
 ) -> Answer {
     let folder = new_folder().map_err(fault)?;
-    let (program, args) = if shell == Shell::None {
-        (command.clone(), args)
-    } else {
-        let (extension, text) = windows_script(shell, &command, cwd.as_deref());
-        let script = folder.join(format!("script.{extension}"));
-        std::fs::write(&script, text).map_err(fault)?;
-        let (program, args) = script_command(shell, &script.to_string_lossy());
-        (program.to_owned(), args)
-    };
-    let group = Group::new(false).map_err(fault)?;
-    let (process, pid) = if limited {
-        let request = Request { program, args, cwd, env, how: How::Quiet };
-        let process = starter::start(&folder, &request, true, Some(&group))?;
-        let begin = Instant::now();
-        let pid = loop {
-            if let Some(progress) = starter::progress(&folder, &process)? {
-                break progress.pid;
-            }
-            if begin.elapsed() > Duration::from_secs(30) {
-                group.end();
-                return Err(fault("Windows does not get round to starting the program"));
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        };
-        (process, pid)
-    } else {
-        environment::refresh();
-        let output = File::create(folder.join(OUTPUT)).map_err(fault)?;
-        let mut process = quiet(&program, &args, cwd.as_deref())?;
-        process.envs(&env).stdin(Stdio::null()).stderr(output.try_clone().map_err(fault)?).stdout(output);
-        let child = process.spawn().map_err(|e| fault(format!("could not start {program}: {e}")))?;
-        let (pid, process) = (child.id(), Handle::from(child));
-        group.add(process.0);
-        (process, pid)
-    };
+    let started = start_in(&folder, &command, args, shell, limited, cwd, env);
+    let (process, group, pid) = started.inspect_err(|_| drop(std::fs::remove_dir_all(&folder)))?;
     let mut jobs = jobs();
     let number = jobs.keys().next_back().map_or_else(first_number, |n| n + 1);
     let mut job = Job { process, group, pid, command, folder, started: Instant::now(), ended: None };
@@ -157,6 +121,52 @@ pub fn start(
         std::thread::spawn(tidy);
     }
     value(info)
+}
+
+/// Returns the process, everything that belongs to it, and the number that the user would see.
+fn start_in(
+    folder: &Path,
+    command: &str,
+    args: Vec<String>,
+    shell: Shell,
+    limited: bool,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+) -> Result<(Handle, Group, u32), Fault> {
+    let (program, args) = if shell == Shell::None {
+        (command.to_owned(), args)
+    } else {
+        let (extension, text) = windows_script(shell, command, cwd.as_deref());
+        let script = folder.join(format!("script.{extension}"));
+        std::fs::write(&script, text).map_err(fault)?;
+        let (program, args) = script_command(shell, &script.to_string_lossy());
+        (program.to_owned(), args)
+    };
+    let group = Group::new(false).map_err(fault)?;
+    if limited {
+        let request = Request { program, args, cwd, env, how: How::Quiet };
+        let process = starter::start(folder, &request, true, Some(&group))?;
+        let begin = Instant::now();
+        loop {
+            if let Some(progress) = starter::progress(folder, &process)? {
+                return Ok((process, group, progress.pid));
+            }
+            if begin.elapsed() > Duration::from_secs(30) {
+                group.end();
+                return Err(fault("Windows does not get round to starting the program"));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    environment::check(&env)?;
+    environment::refresh();
+    let output = File::create(folder.join(OUTPUT)).map_err(fault)?;
+    let mut process = quiet(&program, &args, cwd.as_deref())?;
+    process.envs(&env).stdin(Stdio::null()).stderr(output.try_clone().map_err(fault)?).stdout(output);
+    let child = process.spawn().map_err(|e| fault(format!("could not start {program}: {e}")))?;
+    let (pid, process) = (child.id(), Handle::from(child));
+    group.add(process.0);
+    Ok((process, group, pid))
 }
 
 /// The host may still ask for jobs of the helper that ran before this one, so their numbers
@@ -173,33 +183,28 @@ pub fn quiet(program: &str, args: &[String], cwd: Option<&str>) -> Result<Comman
     {
         return Err(fault(format!("there is no folder {cwd}")));
     }
-    let mut command = Command::new(find(program, cwd));
-    command.args(args).creation_flags(CREATE_NO_WINDOW.0);
-    command.current_dir(cwd.map_or_else(environment::home, PathBuf::from));
+    let folder = cwd.map_or_else(environment::home, PathBuf::from);
+    let mut command = Command::new(find(program, &folder));
+    command.args(args).creation_flags(CREATE_NO_WINDOW.0).current_dir(folder);
     Ok(command)
 }
 
 /// Windows only completes the ending .exe, but many tools are scripts, such as npx.cmd. And
-/// it looks for a program from the folder of the helper, not from that of the command.
-fn find(program: &str, cwd: Option<&str>) -> OsString {
+/// it looks first into the folder of the helper, into which other programs may write.
+fn find(program: &str, folder: &Path) -> OsString {
     const ENDS: [&str; 4] = [".exe", ".cmd", ".bat", ".com"];
     let is_complete = ENDS.iter().any(|end| program.to_lowercase().ends_with(end));
     let ends: &[&str] = if is_complete { &[""] } else { &ENDS };
-    let names: Vec<String> = ends.iter().map(|end| format!("{program}{end}")).collect();
-    let in_path = || names.iter().find_map(|name| search_path(name));
-    let in_folder = || {
-        let folder = Path::new(cwd?);
-        names.iter().map(|name| folder.join(name)).find(|path| path.is_file())
+    let look = |folder: &Path| {
+        // Programs from the store are links that cannot be followed.
+        let is_there = |path: &PathBuf| std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir());
+        ends.iter().map(|end| folder.join(format!("{program}{end}"))).find(is_there)
     };
-    let found = if program.contains(['\\', '/']) { in_folder().or_else(in_path) } else { in_path().or_else(in_folder) };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let in_path = || std::env::split_paths(&path).find_map(|folder| look(&folder));
+    let found =
+        if program.contains(['\\', '/']) { look(folder).or_else(in_path) } else { in_path().or_else(|| look(folder)) };
     found.map_or_else(|| program.into(), PathBuf::into_os_string)
-}
-
-fn search_path(name: &str) -> Option<PathBuf> {
-    let mut buffer = [0u16; 1024];
-    // SAFETY: the buffer has the size that is passed.
-    let length = unsafe { SearchPathW(None, &HSTRING::from(name), None, Some(&mut buffer), None) } as usize;
-    (1..buffer.len()).contains(&length).then(|| OsString::from_wide(&buffer[..length]).into())
 }
 
 pub fn quote(word: &str) -> String {

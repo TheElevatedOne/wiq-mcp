@@ -38,10 +38,10 @@ mod window;
 #[cfg(windows)]
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [option, folder] = args.as_slice()
-        && option == starter::OPTION
-    {
-        std::process::exit(starter::main(folder.as_ref()));
+    match args.as_slice() {
+        [option, folder] if option == starter::OPTION => std::process::exit(starter::main(folder.as_ref())),
+        [option, old] if option == update::OPTION && update::take_over(&old.to_string_lossy()) => return,
+        _ => {}
     }
     system::prepare_process();
     // After an update the old helper needs a moment to end.

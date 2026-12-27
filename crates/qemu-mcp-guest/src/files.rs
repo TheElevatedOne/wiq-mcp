@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
-use crate::session::{Answer, Call, fault, value};
+use crate::session::{Answer, Call, fault, fault_with, value};
 use crate::system::hex;
 
 pub fn read(call: &Call, path: &str, offset: u64, max: Option<u64>) -> Answer {
@@ -49,7 +49,8 @@ pub fn write(call: &Call, path: &str) -> Answer {
     let done = result.map_err(|e| fault(format!("cannot write {path}: {e}")))?;
     rename(&part, &target).map_err(|e| {
         let _ = std::fs::remove_file(&part);
-        fault(format!("cannot replace {path}: {e}"))
+        let message = format!("cannot replace {path}: {e}");
+        if is_in_use(&e) { fault_with(message, "a program may have it open") } else { fault(message) }
     })?;
     value(done)
 }
@@ -81,7 +82,6 @@ pub fn receive(call: &Call, path: &Path) -> std::io::Result<FileDone> {
     if call.is_cancelled() {
         return Err(std::io::Error::other("cancelled"));
     }
-    file.sync_all()?;
     Ok(FileDone { size, sha256: hex(&hash.finalize()) })
 }
 
