@@ -6,6 +6,7 @@ use qemu_mcp_proto::{Acted, Launched, Node, Op, Rect, Tree, UiAct, Window, Windo
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::screen::MouseAction;
 use super::{Context, count, screen};
 use crate::reply::{Reply, from_guest, hinted};
 use crate::vm::Vm;
@@ -172,6 +173,10 @@ enum ActAction {
     Collapse,
     Focus,
     ScrollIntoView,
+    /// With the mouse, in its middle. For controls that do not react to invoke or toggle.
+    Click,
+    DoubleClick,
+    RightClick,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -190,6 +195,12 @@ pub struct ActArgs {
 
 pub async fn act(cx: &Context, args: ActArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
+    let click = match args.action {
+        ActAction::Click => Some(MouseAction::Click),
+        ActAction::DoubleClick => Some(MouseAction::Double),
+        ActAction::RightClick => Some(MouseAction::Right),
+        _ => None,
+    };
     let act = match args.action {
         ActAction::Invoke => UiAct::Invoke,
         ActAction::SetValue => UiAct::SetValue,
@@ -199,12 +210,24 @@ pub async fn act(cx: &Context, args: ActArgs) -> Result<Reply> {
         ActAction::Collapse => UiAct::Collapse,
         ActAction::Focus => UiAct::Focus,
         ActAction::ScrollIntoView => UiAct::ScrollIntoView,
+        ActAction::Click | ActAction::DoubleClick | ActAction::RightClick => UiAct::Show,
     };
     let op = Op::UiAct { reference: args.r#ref, act, value: args.value };
     let acted: Acted = vm.guest.helper().await?.ask(op).await?;
     let mut node = acted.node;
     node.level = 0;
-    let reply = Reply::text("Done. The control now:").and_text(from_guest("control", &node_line(&node)));
+    let done = match click {
+        None => "Done. The control now:".to_owned(),
+        Some(action) => {
+            if node.rect.w <= 0 || node.rect.h <= 0 {
+                bail!("the control is not on the screen, so it cannot be clicked");
+            }
+            let (x, y) = node.rect.center();
+            screen::click(&vm, action, x, y).await?;
+            format!("{action:?} at {x},{y} (screen pixels) on:")
+        }
+    };
+    let reply = Reply::text(done).and_text(from_guest("control", &node_line(&node)));
     if args.look { screen::look(cx, &vm, reply).await } else { Ok(reply) }
 }
 
