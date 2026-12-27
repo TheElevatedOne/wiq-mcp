@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qemu_mcp_proto::Fault;
 use serde::{Deserialize, Serialize};
@@ -99,17 +99,15 @@ pub fn progress(folder: &Path, process: &Handle) -> Result<Option<Progress>, Fau
 /// although the helper is an administrator. Returns its process and its halted thread.
 fn run_like_the_desktop(line: &str) -> Result<(Handle, Handle), Fault> {
     let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    let desktop = desktop().ok_or_else(|| {
+        fault_with(
+            "there is no desktop, and its rights are needed to start a program like a normal user",
+            "wait until the user has signed in, or start it as admin",
+        )
+    })?;
     // SAFETY: all pointers belong to local variables that outlive the calls.
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
-        if pid == 0 {
-            return Err(fault_with(
-                "the desktop is not there yet, and its rights are needed to start a program like a normal user",
-                "wait a moment, or start it as admin",
-            ));
-        }
-        let desktop = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(fault)?);
+        let desktop = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, desktop).map_err(fault)?);
         let mut token = HANDLE::default();
         OpenProcessToken(desktop.0, TOKEN_DUPLICATE, &mut token).map_err(fault)?;
         let token = Handle(token);
@@ -133,6 +131,24 @@ fn run_like_the_desktop(line: &str) -> Result<(Handle, Handle), Fault> {
         )
         .map_err(|e| fault(format!("Windows does not start programs with normal rights: {}", e.message())))?;
         Ok((Handle(info.hProcess), Handle(info.hThread)))
+    }
+}
+
+/// The process that shows the desktop. Right after the user has signed in, the helper may run
+/// before it.
+fn desktop() -> Option<u32> {
+    let begin = Instant::now();
+    loop {
+        let mut pid = 0;
+        // SAFETY: the pointer belongs to a local variable. Without a desktop the call fails.
+        unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid)) };
+        if pid != 0 {
+            return Some(pid);
+        }
+        if begin.elapsed() > Duration::from_secs(15) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 

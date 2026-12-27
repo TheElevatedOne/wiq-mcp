@@ -830,7 +830,8 @@ async fn the_helper_under_wine() {
     let mut failed = Vec::new();
     macro_rules! check {
         ($name:ident) => {
-            if only.is_empty() || only.split(',').any(|n| n == stringify!($name)) {
+            // Wine only starts its desktop when a program asks for the screen, as `info` does.
+            if only.is_empty() || stringify!($name) == "info" || only.split(',').any(|n| n == stringify!($name)) {
                 println!("{}", stringify!($name));
                 let begin = Instant::now();
                 let result = match tokio::time::timeout(Duration::from_secs(120), $name(&desk)).await {
@@ -860,7 +861,7 @@ async fn the_helper_under_wine() {
     check!(many_at_once);
     check!(cancelling);
     check!(reconnecting);
-    if only.is_empty() || only.contains("port") {
+    if only.is_empty() || only.split(',').any(|n| n == "port") {
         // The port goes and comes back, as when Windows sleeps.
         let _ = bridge.kill();
         let _ = bridge.wait();
