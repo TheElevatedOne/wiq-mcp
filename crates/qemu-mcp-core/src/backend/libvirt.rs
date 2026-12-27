@@ -37,8 +37,9 @@ impl Libvirt {
 
     fn connect(&self) -> Result<Connect> {
         let mut slot = self.connection.lock().unwrap();
+        // `is_alive` does not notice that libvirtd was restarted, a question does.
         if let Some(connection) = slot.as_ref()
-            && connection.is_alive().unwrap_or(false)
+            && connection.lib_version().is_ok()
         {
             return Ok(connection.clone());
         }
