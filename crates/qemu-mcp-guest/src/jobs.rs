@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qemu_mcp_proto::{Fault, GUEST_DIR, JobInfo, Shell, script_command, windows_script};
@@ -25,6 +25,10 @@ pub const OUTPUT: &str = "output.txt";
 /// Folders of ended jobs go after this time, or when there are too many of them.
 const KEPT_FOR: Duration = Duration::from_secs(24 * 3600);
 const KEPT: usize = 200;
+
+/// A program that prints for ever would fill the disk of the guest, and with it the one of the
+/// host.
+const MAX_OUTPUT: u64 = 1 << 30;
 
 struct Job {
     process: Handle,
@@ -101,6 +105,22 @@ pub fn tidy() {
     }
 }
 
+/// Ends the jobs that have written too much.
+fn watch_sizes() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        for (number, job) in jobs().iter_mut() {
+            if job.ended.is_some() || !job.info(*number).running || job.info(*number).output_bytes < MAX_OUTPUT {
+                continue;
+            }
+            job.group.end();
+            let note = format!("\n[stopped: more than {} MB of output]\n", MAX_OUTPUT >> 20);
+            let file = File::options().append(true).open(job.folder.join(OUTPUT));
+            let _ = file.and_then(|mut file| file.write_all(note.as_bytes()));
+        }
+    }
+}
+
 pub fn start(
     command: String,
     args: Vec<String>,
@@ -109,6 +129,8 @@ pub fn start(
     cwd: Option<String>,
     env: BTreeMap<String, String>,
 ) -> Answer {
+    static WATCH: Once = Once::new();
+    WATCH.call_once(|| drop(std::thread::spawn(|| watch_sizes())));
     let folder = new_folder().map_err(fault)?;
     let started = start_in(&folder, &command, args, shell, limited, cwd, env);
     let (process, group, pid) = started.inspect_err(|_| drop(std::fs::remove_dir_all(&folder)))?;
