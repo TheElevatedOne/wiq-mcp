@@ -378,6 +378,9 @@ async fn jobs(desk: &Desk) -> Result<()> {
         let mut command = program(&["exit", "-5"]);
         command.limited = limited;
         ensure!(run(&helper, command).await?.0 == -5, "limited {limited}");
+        let mut command = program(&[]);
+        (command.limited, command.env) = (limited, BTreeMap::from([("A=B".into(), "c".into())]));
+        println!("  limited {limited}: {}", error(start(&helper, command).await)?);
         let mut command = cmd("cd\necho %0");
         (command.limited, command.cwd) = (limited, Some(r"C:\test".into()));
         let (code, text) = run(&helper, command).await?;

@@ -66,24 +66,26 @@ pub struct Progress {
 
 /// Runs the second process. `group` gets it before it does anything.
 pub fn start(folder: &Path, request: &Request, limited: bool, group: Option<&Group>) -> Result<Handle, Fault> {
+    environment::check(&request.env)?;
     let text = serde_json::to_vec(request).map_err(fault)?;
     std::fs::write(folder.join(REQUEST), text).map_err(fault)?;
     let helper = std::env::current_exe().map_err(fault)?;
     let words = [&helper.to_string_lossy(), OPTION, &folder.to_string_lossy()].map(quote);
     let like_the_desktop = if limited { run_like_the_desktop(&words.join(" "))? } else { None };
-    let Some((process, thread)) = like_the_desktop else {
-        let child = Command::new(helper).arg(OPTION).arg(folder).spawn().map_err(fault)?;
-        let process = Handle::from(child);
-        if let Some(group) = group {
-            group.add(process.0);
+    let (process, thread) = match like_the_desktop {
+        Some((process, thread)) => (process, Some(thread)),
+        None => {
+            let child = Command::new(helper).arg(OPTION).arg(folder).spawn().map_err(fault)?;
+            (Handle::from(child), None)
         }
-        return Ok(process);
     };
     if let Some(group) = group {
         group.add(process.0);
     }
-    // SAFETY: the handle is open.
-    unsafe { ResumeThread(thread.0) };
+    if let Some(thread) = thread {
+        // SAFETY: the handle is open.
+        unsafe { ResumeThread(thread.0) };
+    }
     Ok(process)
 }
 

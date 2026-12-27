@@ -113,41 +113,8 @@ pub fn start(
     env: BTreeMap<String, String>,
 ) -> Answer {
     let folder = new_folder().map_err(fault)?;
-    let (program, args) = if shell == Shell::None {
-        (command.clone(), args)
-    } else {
-        let (extension, text) = windows_script(shell, &command, cwd.as_deref());
-        let script = folder.join(format!("script.{extension}"));
-        std::fs::write(&script, text).map_err(fault)?;
-        let (program, args) = script_command(shell, &script.to_string_lossy());
-        (program.to_owned(), args)
-    };
-    let group = Group::new(false).map_err(fault)?;
-    let (process, pid) = if limited {
-        let request = Request { program, args, cwd, env, how: How::Quiet };
-        let process = starter::start(&folder, &request, true, Some(&group))?;
-        let begin = Instant::now();
-        let pid = loop {
-            if let Some(progress) = starter::progress(&folder, &process)? {
-                break progress.pid;
-            }
-            if begin.elapsed() > Duration::from_secs(30) {
-                group.end();
-                return Err(fault("Windows does not get round to starting the program"));
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        };
-        (process, pid)
-    } else {
-        environment::refresh();
-        let output = File::create(folder.join(OUTPUT)).map_err(fault)?;
-        let mut process = quiet(&program, &args, cwd.as_deref())?;
-        process.envs(&env).stdin(Stdio::null()).stderr(output.try_clone().map_err(fault)?).stdout(output);
-        let child = process.spawn().map_err(|e| fault(format!("could not start {program}: {e}")))?;
-        let (pid, process) = (child.id(), Handle::from(child));
-        group.add(process.0);
-        (process, pid)
-    };
+    let started = start_in(&folder, &command, args, shell, limited, cwd, env);
+    let (process, group, pid) = started.inspect_err(|_| drop(std::fs::remove_dir_all(&folder)))?;
     let mut jobs = jobs();
     let number = jobs.keys().next_back().map_or_else(first_number, |n| n + 1);
     let mut job = Job { process, group, pid, command, folder, started: Instant::now(), ended: None };
@@ -157,6 +124,52 @@ pub fn start(
         std::thread::spawn(tidy);
     }
     value(info)
+}
+
+/// Returns the process, everything that belongs to it, and the number that the user would see.
+fn start_in(
+    folder: &Path,
+    command: &str,
+    args: Vec<String>,
+    shell: Shell,
+    limited: bool,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+) -> Result<(Handle, Group, u32), Fault> {
+    let (program, args) = if shell == Shell::None {
+        (command.to_owned(), args)
+    } else {
+        let (extension, text) = windows_script(shell, command, cwd.as_deref());
+        let script = folder.join(format!("script.{extension}"));
+        std::fs::write(&script, text).map_err(fault)?;
+        let (program, args) = script_command(shell, &script.to_string_lossy());
+        (program.to_owned(), args)
+    };
+    let group = Group::new(false).map_err(fault)?;
+    if limited {
+        let request = Request { program, args, cwd, env, how: How::Quiet };
+        let process = starter::start(folder, &request, true, Some(&group))?;
+        let begin = Instant::now();
+        loop {
+            if let Some(progress) = starter::progress(folder, &process)? {
+                return Ok((process, group, progress.pid));
+            }
+            if begin.elapsed() > Duration::from_secs(30) {
+                group.end();
+                return Err(fault("Windows does not get round to starting the program"));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    environment::check(&env)?;
+    environment::refresh();
+    let output = File::create(folder.join(OUTPUT)).map_err(fault)?;
+    let mut process = quiet(&program, &args, cwd.as_deref())?;
+    process.envs(&env).stdin(Stdio::null()).stderr(output.try_clone().map_err(fault)?).stdout(output);
+    let child = process.spawn().map_err(|e| fault(format!("could not start {program}: {e}")))?;
+    let (pid, process) = (child.id(), Handle::from(child));
+    group.add(process.0);
+    Ok((process, group, pid))
 }
 
 /// The host may still ask for jobs of the helper that ran before this one, so their numbers
