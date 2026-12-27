@@ -175,7 +175,7 @@ pub struct PauseArgs {
 pub async fn pause(cx: &Context, args: PauseArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
     let freeze = args.on;
-    on(&vm.backend, move |b| b.pause(freeze)).await?;
+    vm.ask(move |b| b.pause(freeze)).await?;
     if freeze {
         return Ok(Reply::text("Paused. Other tools do not work until vm_pause with on=false."));
     }
@@ -288,7 +288,7 @@ pub async fn network(cx: &Context, args: NetworkArgs) -> Result<Reply> {
         bail!("this VM is reached over its network, so it cannot be turned off");
     }
     let up = args.on;
-    on(&vm.backend, move |b| b.set_network(up)).await?;
+    vm.ask(move |b| b.set_network(up)).await?;
     Ok(Reply::text(if up {
         "The network cable is plugged in."
     } else {
@@ -317,7 +317,7 @@ pub struct PowerArgs {
 pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
     let vm = cx.any_vm(&args.vm)?;
     cx.take_over(&vm, "Go on anyway").await?;
-    let power = on(&vm.backend, |b| b.power()).await?;
+    let power = vm.ask(|b| b.power()).await?;
     // Who has not started the VM does not know what is open in it. The user is asked anyway.
     if vm.state().holder.is_some() || (power.is_on() && !cx.session.person) {
         vm.check_holder(&cx.session)?;
@@ -351,7 +351,7 @@ pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
 
 /// A VM that this program did not start belongs to the user, with everything open in it.
 async fn ask_for_foreign(cx: &Context, vm: &Vm, what: &str) -> Result<()> {
-    if vm.is_our_run().await? || !on(&vm.backend, |b| b.power()).await?.is_on() {
+    if vm.is_our_run().await? || !vm.ask(|b| b.power()).await?.is_on() {
         return Ok(());
     }
     let question = format!("{what} the virtual machine {}? It was started by somebody else, not by qemu-mcp.", vm.name);

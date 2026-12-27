@@ -669,6 +669,10 @@ impl Vm {
             lines.push(self.after_failed_start(saved, e).await?);
         }
         drop(room);
+        // The user may have saved it while it was paused.
+        if matches!(self.ask(|b| b.power()).await, Ok(Power::Paused)) {
+            let _ = self.ask(|b| b.pause(false)).await;
+        }
         self.drop_outdated_state().await;
         if let Err(e) = self.is_our_run().await {
             eprintln!("{}: the number of this run is not known yet: {e:#}", self.name);
@@ -1850,6 +1854,14 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- start
+
+    #[tokio::test]
+    async fn a_vm_that_was_saved_while_it_was_paused_goes_on() {
+        let fake = Fake::saved();
+        fake.state().paused = true;
+        started("saved-paused", &fake, "").await;
+        assert!(fake.state().on && !fake.state().paused, "{:?}", fake.calls());
+    }
 
     #[tokio::test]
     async fn a_saved_state_that_cannot_be_resumed_is_kept() {
