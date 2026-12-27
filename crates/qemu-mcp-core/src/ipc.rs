@@ -383,10 +383,12 @@ async fn send(write: &mut (impl AsyncWriteExt + Unpin), message: &ToDaemon) -> R
 
 /// Connects, or gives nothing if no daemon is there.
 async fn dial() -> Result<Option<UnixStream>> {
+    // Reset: a daemon was there and is ending in this very moment.
+    const NOBODY: [ErrorKind; 3] = [ErrorKind::NotFound, ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset];
     let path = socket_path();
     match UnixStream::connect(&path).await {
         Ok(stream) => Ok(Some(stream)),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+        Err(e) if NOBODY.contains(&e.kind()) => Ok(None),
         Err(e) => Err(e).with_context(|| format!("cannot reach the daemon at {}", path.display())),
     }
 }
