@@ -32,7 +32,7 @@ use crate::group::Group;
 use crate::jobs::{OUTPUT, quiet, quote};
 use crate::session::{fault, fault_with};
 use crate::system::Handle;
-use crate::{environment, launch};
+use crate::{environment, launch, window};
 
 /// The helper with this option and a folder is such a process.
 pub const OPTION: &str = "--start";
@@ -60,6 +60,8 @@ pub enum How {
 pub struct Progress {
     /// 0 if Windows has only passed the work on to a program that was already running.
     pub pid: u32,
+    /// The file name of what this process runs.
+    pub program: String,
     pub exit_code: Option<i32>,
     error: Option<String>,
 }
@@ -194,12 +196,16 @@ fn begin(folder: &Path, tell: &dyn Fn(&Progress)) -> Result<i32, Fault> {
         }
         How::Visible { watch_ms } => (launch::open(&request)?, Some(Duration::from_millis(watch_ms))),
     };
-    let pid = process.as_ref().map_or(0, Handle::pid);
-    tell(&Progress { pid, ..Default::default() });
-    let Some(process) = process else { return Ok(0) };
+    let Some(process) = process else {
+        tell(&Progress::default());
+        return Ok(0);
+    };
+    let mut now = Progress { pid: process.pid(), program: window::program_of(&process), ..Default::default() };
+    tell(&now);
     let Some(code) = process.wait(watch) else { return Ok(0) };
     if watch.is_some() {
-        tell(&Progress { pid, exit_code: Some(code), error: None });
+        now.exit_code = Some(code);
+        tell(&now);
     }
     Ok(code)
 }

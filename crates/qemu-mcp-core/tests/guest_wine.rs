@@ -20,13 +20,15 @@ use qemu_mcp_core::backend::ChannelIo;
 use qemu_mcp_core::guest::helper::{Event, Helper};
 use qemu_mcp_proto::{
     Acted, FileDone, FileEntry, Frame, GUEST_DIR, Info, JobInfo, Launched, OcrLine, Op, Rect, Shell, StateLine, Tree,
-    UiAct, Window, WindowAct, encode,
+    Typed, UiAct, Window, WindowAct, encode,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const PIPE: &str = r"\\.\pipe\qemu-mcp-test";
 const PROGRAM: &str = r"C:\test\program.exe";
+/// The same without a console window.
+const SILENT: &str = r"C:\test\silent.exe";
 
 // -------------------------------------------------------------------- surroundings
 
@@ -89,6 +91,11 @@ impl Desk {
         desk.clean("wineserver").arg("-k").status()?;
         std::fs::create_dir_all(desk.disk(r"C:\test"))?;
         std::fs::copy(built("examples/test_program.exe"), desk.disk(PROGRAM))?;
+        let mut silent = std::fs::read(built("examples/test_program.exe"))?;
+        let header = u32::from_le_bytes(silent[0x3c..0x40].try_into()?) as usize;
+        // Subsystem in the optional header: 2 means windows instead of a console.
+        silent[header + 24 + 68] = 2;
+        std::fs::write(desk.disk(SILENT), silent)?;
         std::fs::copy(built("examples/port_bridge.exe"), desk.disk(r"C:\test\bridge.exe"))?;
         std::fs::create_dir_all(desk.disk(GUEST_DIR))?;
         std::fs::copy(built("qemu-mcp-guest.exe"), desk.disk(&helper_path()))?;
@@ -478,6 +485,27 @@ async fn launching(desk: &Desk) -> Result<()> {
         act(&helper, window.hwnd, WindowAct::Close).await?;
         window_until(&helper, "a document", |w| w.is_none()).await?;
     }
+    // A program that only runs once shows a document in the window that it has.
+    let show = async |title: &str| {
+        let started = launch(&helper, PROGRAM, &["window", title, r"C:\test\typed"], false, 15_000).await?;
+        started.window.context("no window")
+    };
+    let (first, other) = (show("The first").await?, show("Another").await?);
+    let mut title = "The first".to_owned();
+    for (limited, new_title) in [(false, "letter.txt - The first"), (true, "list.txt - The first")] {
+        let begin = Instant::now();
+        let started = launch(&helper, SILENT, &["hand", &title, new_title], limited, 15_000).await?;
+        println!("  handed over after {:?}: {started:?}", begin.elapsed());
+        let window = started.window.context("no window")?;
+        ensure!(window.hwnd == first.hwnd && window.title == new_title && window.focused, "{window:?}");
+        ensure!(begin.elapsed() < Duration::from_secs(5), "it took {:?}", begin.elapsed());
+        title = new_title.to_owned();
+    }
+    for window in [first, other] {
+        act(&helper, window.hwnd, WindowAct::Close).await?;
+    }
+    window_until(&helper, &title, |w| w.is_none()).await?;
+
     // While a program hangs in front of all others.
     let hanging = launch(&helper, PROGRAM, &["hang", "Hanging"], false, 15_000).await?;
     let title = "Odd \"quo te\" & %PATH% ^(x) \\\"日本\" \\";
@@ -574,14 +602,25 @@ async fn ui(desk: &Desk) -> Result<()> {
 
 async fn typing(desk: &Desk) -> Result<()> {
     let helper = desk.connect().await?;
-    let started = launch(&helper, PROGRAM, &["window", "Typing", r"C:\test\typed"], false, 15_000).await?;
-    let hwnd = started.window.context("no window")?.hwnd;
+    helper.ask::<()>(Op::ClipboardSet { text: "from before ä\n2".into() }).await?;
     let text = "Grüße, \"žluťoučký\" kůň!\n@ € ß {[]} 日本 🎉 end";
-    helper.ask::<()>(Op::TypeText { text: text.into() }).await?;
-    let typed = || std::fs::read_to_string(desk.disk(r"C:\test\typed")).map(|t| t.replace("\r\n", "\n"));
-    let result = until("the typed text", 5, || Ok(typed().ok().filter(|t| t == text)));
-    ensure!(result.is_ok(), "typed: {:?}", typed());
-    act(&helper, hwnd, WindowAct::Close).await?;
+    for paste in [false, true] {
+        let started = launch(&helper, PROGRAM, &["window", "Typing", r"C:\test\typed"], false, 15_000).await?;
+        let hwnd = started.window.context("no window")?.hwnd;
+        let begin = Instant::now();
+        // Wine does not tell what a control holds, so there is nothing to compare.
+        let typed: Typed = helper.ask(Op::TypeText { text: text.into(), paste }).await?;
+        println!("  paste {paste} after {:?}: {typed:?}", begin.elapsed());
+        ensure!(begin.elapsed() < Duration::from_millis(if paste { 1200 } else { 2500 }), "it took too long");
+        let typed = || std::fs::read_to_string(desk.disk(r"C:\test\typed")).map(|t| t.replace("\r\n", "\n"));
+        let result = until("the typed text", 5, || Ok(typed().ok().filter(|t| t == text)));
+        ensure!(result.is_ok(), "typed: {:?}", typed());
+        act(&helper, hwnd, WindowAct::Close).await?;
+        window_until(&helper, "Typing", |w| w.is_none()).await?;
+        std::fs::remove_file(desk.disk(r"C:\test\typed"))?;
+        let back: Option<String> = helper.ask(Op::ClipboardGet).await?;
+        ensure!(back.as_deref() == Some("from before ä\n2"), "the clipboard holds {back:?}");
+    }
     let long = "ž€🎉".repeat(300_000);
     for text in ["one line", "", "Zeilen\nmit 日本 🎉\n", &long] {
         helper.ask::<()>(Op::ClipboardSet { text: text.into() }).await?;
@@ -795,7 +834,7 @@ async fn mixed(desk: &Desk) -> Result<()> {
     }
     let (mut slowest, mut count) = (Duration::ZERO, 0u32);
     let begin = Instant::now();
-    while transfers.len() > 0 {
+    while !transfers.is_empty() {
         let asked = Instant::now();
         let _: Info = helper.ask(Op::Info).await?;
         slowest = slowest.max(asked.elapsed());
