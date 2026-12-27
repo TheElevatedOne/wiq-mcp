@@ -10,6 +10,7 @@ mod power;
 mod qmp;
 mod screen;
 mod ssh;
+mod tunnel;
 mod usb;
 
 use std::io::Read;
@@ -106,8 +107,13 @@ async fn files_go_there_and_back(guest: &Guest) -> Result<()> {
         assert!(sh(guest, &format!("sha256sum \"{file}\"")).await?.starts_with(&sent.sha256));
     }
     guest.write_file(file, noise(3_000_000).as_slice()).await?;
-    assert_eq!(read(guest, file, Some(1000)).await?.len(), 1000);
+    let all = read(guest, file, None).await?;
+    assert!(read(guest, file, Some(1000)).await? == all[..1000]);
+    assert!(guest.read_end(file, 1000).await? == all[all.len() - 1000..]);
+    assert!(guest.read_end(file, 1_500_000).await? == all[1_500_000..]);
+    assert!(guest.read_end(file, 4_000_000).await? == all);
     println!("{:#}", read(guest, "/no/such/file", None).await.unwrap_err());
+    println!("{:#}", guest.read_end("/no/such/file", 1000).await.unwrap_err());
     println!("{:#}", guest.write_file("/etc/passwd/x", noise(3_000_000).as_slice()).await.unwrap_err());
 
     let names = |found: Vec<FileEntry>| found.into_iter().map(|f| f.path).collect::<Vec<_>>();
