@@ -274,6 +274,18 @@ fn serve(call: &Call, op: Op) {
 }
 
 fn answer(call: &Call, op: Op) -> Answer {
+    let needs_the_screen = matches!(
+        op,
+        Op::Windows
+            | Op::WindowAct { .. }
+            | Op::UiTree { .. }
+            | Op::UiAct { .. }
+            | Op::Ocr { .. }
+            | Op::TypeText { .. }
+    );
+    if needs_the_screen && let Some(what) = window::covered_by() {
+        return Err(fault_with(what, "use screenshot, and keyboard with via=host"));
+    }
     match op {
         Op::Info => value(system::info()),
         Op::SetClock { unix_ms } => system::set_clock(unix_ms),
