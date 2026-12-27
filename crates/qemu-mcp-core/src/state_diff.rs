@@ -130,7 +130,7 @@ fn describe_value(name: &str, data: &str) -> String {
 }
 
 pub fn is_noise(name: &str) -> bool {
-    const PLACES: [&str; 31] = [
+    const PLACES: [&str; 32] = [
         r"\appdata\local\temp\",
         r"\appdata\local\microsoft\windows\",
         r"\appdata\local\packages\",
@@ -154,7 +154,8 @@ pub fn is_noise(name: &str) -> bool {
         r"\windows\prefetch\",
         r"\windows\logs\",
         r"\ntuser.dat",
-        r"\microsoft\windows\currentversion\explorer",
+        r"hkcu\software\microsoft\windows\currentversion\explorer",
+        r"\microsoft\windows\currentversion\vfuprovider",
         r"\microsoft\windows nt\currentversion\notifications",
         r"\microsoft\windows\currentversion\bits",
         r"\microsoft\windows search",
@@ -163,8 +164,10 @@ pub fn is_noise(name: &str) -> bool {
         r"\microsoft\windows nt\currentversion\schedule",
         r"\microsoft\windows\currentversion\cloudstore",
     ];
+    /// Installers write here: which program opens a type of file, and what starts by itself.
+    const WANTED: [&str; 2] = [r"\explorer\fileexts\", r"\explorer\startupapproved\"];
     let name = name.to_lowercase();
-    PLACES.iter().any(|p| name.contains(p))
+    PLACES.iter().any(|p| name.contains(p)) && !WANTED.iter().any(|w| name.contains(w))
 }
 
 /// The findings that matter most first, then examples of each kind.
@@ -243,6 +246,14 @@ mod tests {
             writeln!(gz, "{}", serde_json::to_string(line).unwrap()).unwrap();
         }
         gz.finish().unwrap();
+    }
+
+    #[test]
+    fn noise_leaves_what_installers_do() {
+        let explorer = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
+        assert!(is_noise(&format!(r"HKCU\{explorer}\UserAssist\{{CEBFF5CD}}\Count")));
+        assert!(!is_noise(&format!(r"HKCU\{explorer}\FileExts\.flac\OpenWithProgids")));
+        assert!(!is_noise(&format!(r"HKLM\{explorer}\ShellIconOverlayIdentifiers\Vendor")));
     }
 
     #[test]

@@ -95,6 +95,12 @@ pub async fn run(vm: &Arc<Vm>) -> String {
             found.note("usbmon cannot be read, so capture kind usb_host does not work. It is optional; see the README")
         }
     }
+    if config.backend == BackendKind::Libvirt && config.uri() == "qemu:///system" && !guests_are_saved_at_shutdown() {
+        found.note(
+            "if this computer is shut down while the VM runs, the VM loses its power. libvirt-guests.service would save \
+             it; see the known limits in the README",
+        );
+    }
     let hooks = &vm.global.hooks;
     for (name, hook) in [
         ("before_start", &hooks.before_start),
@@ -109,4 +115,13 @@ pub async fn run(vm: &Arc<Vm>) -> String {
         found.check(exists, format!("hook {name}"), format!("{program} does not exist"));
     }
     found.0.join("\n")
+}
+
+/// Whether systemd starts the service of libvirt that takes care of running VMs at a shutdown.
+fn guests_are_saved_at_shutdown() -> bool {
+    let Ok(targets) = std::fs::read_dir("/etc/systemd/system") else { return false };
+    targets.flatten().any(|target| {
+        let is_wanted_by = target.file_name().to_string_lossy().ends_with(".wants");
+        is_wanted_by && target.path().join("libvirt-guests.service").symlink_metadata().is_ok()
+    })
 }
