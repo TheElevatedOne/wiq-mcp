@@ -90,7 +90,7 @@ impl Backend for Qmp {
         Ok(None)
     }
 
-    fn start(&self) -> Result<()> {
+    fn start(&self) -> Result<bool> {
         bail!(NOT_HERE)
     }
 

@@ -273,12 +273,16 @@ impl Vm {
                 ));
             }
             Power::Off { saved } => {
-                resumed = saved;
-                self.power_on(session, saved, progress).await?;
-                lines.push(match saved {
-                    true => format!("{} continues from its saved state.", self.name),
-                    false => format!(
+                resumed = self.power_on(session, saved, progress).await?;
+                lines.push(match (saved, resumed) {
+                    (_, true) => format!("{} continues from its saved state.", self.name),
+                    (false, false) => format!(
                         "{} had no saved state, so it was booted. Programs that were open before are closed.",
+                        self.name
+                    ),
+                    (true, false) => format!(
+                        "The saved state of {} was not written to its end, so libvirt removed it and booted the VM. \
+                         Programs that were open before are closed.",
                         self.name
                     ),
                 });
@@ -294,7 +298,8 @@ impl Vm {
         Ok(lines)
     }
 
-    async fn power_on(self: &Arc<Self>, session: &Session, saved: bool, progress: &Progress) -> Result<()> {
+    /// Returns whether the VM goes on from its saved state.
+    async fn power_on(self: &Arc<Self>, session: &Session, saved: bool, progress: &Progress) -> Result<bool> {
         if !saved
             && self.config.lifecycle.start == crate::config::StartMode::Resume
             && self.config.lifecycle.no_saved_state == NoSavedState::Refuse
@@ -315,18 +320,21 @@ impl Vm {
             })?;
         }
         progress(format!("{} {}", if saved { "Resuming" } else { "Booting" }, self.name));
-        if let Err(e) = on(&self.backend, |b| b.start()).await {
-            self.after_save(session).await;
-            let still = matches!(on(&self.backend, |b| b.power()).await, Ok(Power::Off { saved: true }));
-            if saved && still {
-                return Err(hinted(
-                    format!("{} could not continue from its saved state: {e:#}", self.name),
-                    "the saved state was kept. Report this to the user; only they decide whether to discard it \
-                     (vm_power with action discard_saved_state) and boot Windows anew",
-                ));
+        let resumed = match on(&self.backend, |b| b.start()).await {
+            Ok(resumed) => resumed,
+            Err(e) => {
+                self.after_save(session).await;
+                let still = matches!(on(&self.backend, |b| b.power()).await, Ok(Power::Off { saved: true }));
+                if saved && still {
+                    return Err(hinted(
+                        format!("{} could not continue from its saved state: {e:#}", self.name),
+                        "the saved state was kept. Report this to the user; only they decide whether to discard it \
+                         (vm_power with action discard_saved_state) and boot Windows anew",
+                    ));
+                }
+                return Err(e.context(format!("{} could not be started", self.name)));
             }
-            return Err(e.context(format!("{} could not be started", self.name)));
-        }
+        };
         let run_id = on(&self.backend, |b| b.run_id()).await?.unwrap_or_default();
         let mut state = self.state();
         state.ours = Some(run_id);
@@ -335,7 +343,7 @@ impl Vm {
         state.log = None;
         drop(state);
         self.remember();
-        Ok(())
+        Ok(resumed)
     }
 
     async fn check_ram(&self) -> Result<()> {

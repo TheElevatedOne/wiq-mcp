@@ -103,7 +103,9 @@ pub trait Backend: Send + Sync {
     /// Tells two runs of the same VM apart.
     fn run_id(&self) -> Result<Option<String>>;
     fn memory_bytes(&self) -> Result<Option<u64>>;
-    fn start(&self) -> Result<()>;
+    /// Returns whether the VM goes on from its saved state. libvirt throws a state away that was
+    /// not written to its end, and boots.
+    fn start(&self) -> Result<bool>;
     fn save(&self) -> Result<()>;
     fn pause(&self, on: bool) -> Result<()>;
     fn shutdown(&self) -> Result<()>;

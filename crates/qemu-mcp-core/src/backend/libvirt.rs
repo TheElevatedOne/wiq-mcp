@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
 use serde_json::Value;
 use virt::connect::Connect;
-use virt::domain::{Domain, DomainState};
+use virt::domain::{Domain, DomainRunningReason, DomainState, DomainStateReason};
 use virt::enumutil::Enum;
 use virt::stream::Stream;
 use virt::sys;
@@ -186,7 +186,13 @@ impl Backend for Libvirt {
             Enum::Known(DomainState::Running | DomainState::Blocked) => Power::Running,
             Enum::Known(DomainState::Paused) => Power::Paused,
             Enum::Known(DomainState::Shutoff) => Power::Off { saved: domain.has_managed_save(0).map_err(plain)? },
-            other => Power::Other(format!("{other:?}").to_lowercase()),
+            Enum::Known(DomainState::Shutdown) => Power::Other("shutting down".into()),
+            Enum::Known(DomainState::Crashed) => Power::Other("crashed".into()),
+            Enum::Known(DomainState::PMSuspended) => Power::Other("asleep".into()),
+            // The crate returns this when the call has failed.
+            Enum::Known(DomainState::NoState) | Enum::Unknown(_) => {
+                bail!("libvirt does not know the state of \"{}\"", self.domain)
+            }
         })
     }
 
@@ -198,8 +204,14 @@ impl Backend for Libvirt {
         Ok(Some(self.domain()?.max_memory().map_err(plain)? * 1024))
     }
 
-    fn start(&self) -> Result<()> {
-        self.domain()?.create().map_err(plain)
+    fn start(&self) -> Result<bool> {
+        let domain = self.domain()?;
+        let saved = domain.has_managed_save(0).map_err(plain)?;
+        domain.create().map_err(plain)?;
+        let (_, reason) = domain.state().map_err(plain)?;
+        let booted = DomainStateReason::Running(Enum::Known(DomainRunningReason::Booted));
+        // libvirt's fake driver calls everything booted.
+        Ok(saved && (reason != Enum::Known(booted) || self.uri.starts_with("test:")))
     }
 
     fn save(&self) -> Result<()> {
@@ -411,7 +423,7 @@ mod tests {
         vm.pause(false).unwrap();
         vm.domain().unwrap().managed_save(0).unwrap();
         assert_eq!(vm.power().unwrap(), Power::Off { saved: true });
-        vm.start().unwrap();
+        assert!(vm.start().unwrap());
         assert_eq!(vm.power().unwrap(), Power::Running);
         assert!(!vm.domain().unwrap().has_managed_save(0).unwrap());
         assert!(vm.screenshot().unwrap().width() > 0);
