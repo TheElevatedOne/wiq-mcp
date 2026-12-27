@@ -329,6 +329,8 @@ impl Vm {
                 gone_since: None,
             })
             .collect();
+        drop(state);
+        self.usb_changed();
     }
 
     /// Whether the VM still is in the run that this program has started. It may have ended
@@ -999,7 +1001,7 @@ impl Vm {
             state.forwards.clear();
             state.pipes.clear();
         }
-        self.watched.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.usb_changed();
         self.remember();
     }
 
@@ -2068,6 +2070,7 @@ mod tests {
         let next = crate::testing::vm("take-over", &fake, &hooks);
         assert_eq!(next.state().ours.as_deref(), Some("1"));
         assert_eq!(next.state().usb.len(), 1);
+        assert!(next.watched.lock().unwrap().contains(&(9, 99)));
         next.check_holder(&session("a", true)).unwrap();
         next.tick(GONE).await;
         assert!(fake.state().on, "the session has its 60 seconds");

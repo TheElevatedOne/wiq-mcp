@@ -174,9 +174,10 @@ impl Vm {
         Ok(lines)
     }
 
-    fn usb_changed(&self) {
+    /// Tells a running capture which devices it is about.
+    pub fn usb_changed(&self) {
         let state = self.state();
-        let mut watched = self.watched.lock().unwrap();
+        let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
         *watched = state.usb.iter().filter_map(|a| a.address.as_ref()).map(|a| (a.bus, a.device)).collect();
     }
 
