@@ -91,11 +91,12 @@ pub fn parse_chord(text: &str) -> Result<Vec<u16>> {
     Ok(codes)
 }
 
-/// Pixel on an axis of `size` pixels to the 0..=32767 of a USB tablet.
+/// Pixel on an axis of `size` pixels to the 0..=32767 of a USB tablet. Guests turn it back with
+/// `value * size / 32768`, so this aims at the middle of the pixel.
 pub fn absolute(pixel: i32, size: u32) -> u32 {
-    let last = size.saturating_sub(1).max(1);
-    let pixel = pixel.clamp(0, last as i32) as u64;
-    ((pixel * 32767 + u64::from(last) / 2) / u64::from(last)) as u32
+    let size = i64::from(size.max(1));
+    let pixel = i64::from(pixel).clamp(0, size - 1);
+    ((2 * pixel + 1) * 32768 / (2 * size)) as u32
 }
 
 #[cfg(test)]
@@ -124,12 +125,14 @@ mod tests {
 
     #[test]
     fn every_pixel_can_be_hit() {
-        for size in [800, 1080, 1920, 3840] {
+        for size in [1, 800, 1080, 1366, 1920, 3840, 7680] {
             for pixel in 0..size {
-                let back = u64::from(absolute(pixel as i32, size)) * u64::from(size) / 32768;
-                assert!(back.abs_diff(pixel.into()) <= 1, "{pixel} of {size} became {back}");
+                let value = absolute(pixel as i32, size);
+                assert!(value <= 32767);
+                assert_eq!(value * size / 32768, pixel, "of {size}");
             }
-            assert_eq!(absolute(size as i32, size), 32767);
+            assert_eq!(absolute(-5, size), absolute(0, size));
+            assert_eq!(absolute(size as i32, size), absolute(size as i32 - 1, size));
         }
     }
 }

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use image::RgbImage;
 use serde_json::{Value, json};
 
-use super::{Backend, ChannelIo, Power, UsbAddress, command_json, unwrap_return};
+use super::{Backend, ChannelIo, Power, UsbAddress, command_json, unwrap_return, wait_for_release};
 use crate::reply::hinted;
 
 pub struct Qmp {
@@ -134,7 +134,9 @@ impl Backend for Qmp {
                 _ => bail!("key code {code} is not supported by the QMP backend"),
             });
         }
-        self.call("send-key", json!({ "keys": keys, "hold-time": hold_ms })).map(drop)
+        self.call("send-key", json!({ "keys": keys, "hold-time": hold_ms }))?;
+        wait_for_release(codes, hold_ms);
+        Ok(())
     }
 
     fn monitor(&self, command: &str, arguments: Value) -> Result<Value> {

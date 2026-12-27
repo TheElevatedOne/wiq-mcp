@@ -2,6 +2,8 @@
 //! that this needs, `tests/linux-vm/vm.sh test` runs it.
 
 mod channel;
+mod input;
+mod screen;
 
 use std::path::PathBuf;
 use std::sync::Arc;

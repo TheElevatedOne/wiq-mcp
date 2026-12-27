@@ -313,7 +313,7 @@ pub async fn keyboard(cx: &Context, args: KeyboardArgs) -> Result<Reply> {
         let chords = keys.split_whitespace().map(input::parse_chord).collect::<Result<Vec<_>>>()?;
         for codes in chords {
             on(&vm.backend, move |b| b.keys(&codes, 60)).await?;
-            tokio::time::sleep(Duration::from_millis(90)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
         done.push(format!("Pressed {keys}"));
     }
@@ -328,7 +328,6 @@ pub async fn type_on_host(vm: &Vm, text: &str) -> Result<()> {
     for (key, shift) in text.chars().filter_map(input::for_char) {
         let codes = if shift { vec![input::SHIFT, key] } else { vec![key] };
         on(&vm.backend, move |b| b.keys(&codes, 15)).await?;
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(())
 }

@@ -12,7 +12,7 @@ use virt::enumutil::Enum;
 use virt::stream::Stream;
 use virt::sys;
 
-use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return};
+use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return, wait_for_release};
 use crate::reply::hinted;
 
 pub struct Libvirt {
@@ -275,10 +275,12 @@ impl Backend for Libvirt {
     }
 
     fn keys(&self, codes: &[u16], hold_ms: u32) -> Result<()> {
-        let mut codes: Vec<u32> = codes.iter().map(|&c| c.into()).collect();
+        let mut list: Vec<u32> = codes.iter().map(|&c| c.into()).collect();
         self.domain()?
-            .send_key(sys::VIR_KEYCODE_SET_LINUX, hold_ms, codes.as_mut_ptr(), codes.len() as i32, 0)
-            .map_err(plain)
+            .send_key(sys::VIR_KEYCODE_SET_LINUX, hold_ms, list.as_mut_ptr(), list.len() as i32, 0)
+            .map_err(plain)?;
+        wait_for_release(codes, hold_ms);
+        Ok(())
     }
 
     fn monitor(&self, command: &str, arguments: Value) -> Result<Value> {
