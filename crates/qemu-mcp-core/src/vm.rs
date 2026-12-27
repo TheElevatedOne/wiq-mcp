@@ -290,12 +290,13 @@ impl Vm {
     pub async fn is_our_run(&self) -> Result<bool> {
         let Some(known) = self.state().ours.clone() else { return Ok(false) };
         let Some(now) = on(&self.backend, |b| b.run_id()).await? else { return Ok(true) };
-        if known.is_empty() {
+        let same = known.is_empty() || same_run(&known, &now);
+        if same && !known.contains('@') && known != now {
+            // Now it is known more exactly.
             self.state().ours = Some(now);
             self.remember();
-            return Ok(true);
         }
-        Ok(same_run(&known, &now))
+        Ok(same)
     }
 
     // ---------------------------------------------------------------- holder
@@ -1262,6 +1263,21 @@ mod tests {
         }
     }
 
+    /// Waits until something has happened, however busy the computer is.
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..2000 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("it did not happen");
+    }
+
+    fn asked(fake: &Fake, call: &str) -> bool {
+        fake.calls().iter().any(|c| c == call)
+    }
+
     async fn started(name: &str, fake: &Arc<Fake>, more: &str) -> Arc<Vm> {
         let vm = vm(name, fake, more);
         vm.start(&session("a", true), "work", &quiet()).await.unwrap();
@@ -1363,16 +1379,15 @@ mod tests {
         let fake = Fake::saved();
         fake.delay("start", Duration::from_millis(500));
         let vm = vm("race", &fake, "");
-        let begin = Instant::now();
         let (sa, sb, progress) = (session("a", true), session("b", true), quiet());
         let (a, b) = tokio::join!(vm.start(&sa, "", &progress), async {
-            tokio::task::yield_now().await;
+            until(|| asked(&fake, "start")).await;
             let result = vm.start(&sb, "", &progress).await;
-            (result, begin.elapsed())
+            (result, fake.state().on)
         });
         a.unwrap();
         assert!(b.0.unwrap_err().to_string().contains("in use by session a"));
-        assert!(b.1 < Duration::from_millis(400), "told only after {:?}", b.1);
+        assert!(!b.1, "told only after the start");
         assert_eq!(fake.calls(), ["start"]);
     }
 
@@ -1392,22 +1407,23 @@ mod tests {
     async fn who_waits_for_a_save_gets_the_vm_and_keeps_it() {
         let fake = Fake::saved();
         let vm = started("next", &fake, "").await;
-        fake.delay("save", Duration::from_millis(200));
+        fake.delay("save", Duration::from_millis(400));
         let (sa, sb, progress) = (session("a", true), session("b", true), quiet());
-        let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        let waiting = std::sync::atomic::AtomicBool::new(false);
         let (first, inside, next, second) = tokio::join!(
             vm.save(&sa, &progress),
             async {
-                pause(50).await;
+                until(|| asked(&fake, "save")).await;
                 (vm.check_holder(&sa), vm.hardware().await.map(drop))
             },
             async {
-                pause(60).await;
+                until(|| asked(&fake, "save")).await;
+                waiting.store(true, std::sync::atomic::Ordering::Release);
                 vm.start(&sb, "", &progress).await
             },
             // The first session asks again while the next one is already waiting.
             async {
-                pause(90).await;
+                until(|| waiting.load(std::sync::atomic::Ordering::Acquire)).await;
                 vm.save(&sa, &progress).await
             }
         );
@@ -1550,10 +1566,10 @@ mod tests {
         let fake = Fake::saved();
         let vm = started("frozen", &fake, "").await;
         fake.fail("save", "disk error");
-        fake.delay("save", Duration::from_millis(100));
+        fake.delay("save", Duration::from_millis(200));
         let (s, progress) = (session("a", true), quiet());
         let (result, ()) = tokio::join!(vm.save(&s, &progress), async {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            until(|| asked(&fake, "save")).await;
             fake.state().paused = true;
         });
         assert!(result.is_err() && !fake.state().paused);
@@ -1565,10 +1581,10 @@ mod tests {
         let fake = Fake::saved();
         let vm = started("broke-off", &fake, "").await;
         fake.fail("save", "Cannot recv data: Connection reset by peer");
-        fake.delay("save", Duration::from_millis(50));
+        fake.delay("save", Duration::from_millis(200));
         let (s, progress) = (session("a", true), quiet());
         let (result, ()) = tokio::join!(vm.save(&s, &progress), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            until(|| asked(&fake, "save")).await;
             fake.vanish();
             fake.state().saved = true;
         });
@@ -1579,9 +1595,9 @@ mod tests {
         let fake = Fake::saved();
         let vm = started("crashed-saving", &fake, "").await;
         fake.fail("save", "the monitor closed");
-        fake.delay("save", Duration::from_millis(50));
+        fake.delay("save", Duration::from_millis(200));
         let (result, ()) = tokio::join!(vm.save(&s, &progress), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            until(|| asked(&fake, "save")).await;
             fake.vanish();
         });
         let text = format!("{:#}", result.unwrap_err());
@@ -1643,10 +1659,10 @@ mod tests {
         let fake = Fake::saved();
         let vm = crate::testing::vm("no-answer", &fake, "");
         fake.fail("start", "Cannot recv data: Connection reset by peer");
-        fake.delay("start", Duration::from_millis(50));
+        fake.delay("start", Duration::from_millis(200));
         let (s, progress) = (session("a", true), quiet());
         let (result, ()) = tokio::join!(vm.start(&s, "", &progress), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            until(|| asked(&fake, "start")).await;
             fake.start_by_somebody();
         });
         assert!(result.unwrap().join(" ").contains("although the start reported an error"));
@@ -1657,10 +1673,10 @@ mod tests {
     async fn a_start_that_the_user_was_faster_with_stays_theirs() {
         let fake = Fake::saved();
         let vm = vm("faster", &fake, "");
-        fake.delay("start", Duration::from_millis(50));
+        fake.delay("start", Duration::from_millis(200));
         let (s, progress) = (session("a", true), quiet());
         let (result, ()) = tokio::join!(vm.start(&s, "", &progress), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            until(|| asked(&fake, "start")).await;
             fake.start_by_somebody();
         });
         assert!(result.unwrap_err().to_string().contains("somebody else has started"));
@@ -1777,7 +1793,7 @@ mod tests {
         fake.fail("screenshot", "not yet");
         let (s, progress) = (session("a", true), quiet());
         let (result, ()) = tokio::join!(vm.start(&s, "", &progress), async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            until(|| fake.state().on).await;
             fake.vanish();
         });
         let text = result.unwrap_err().to_string();
@@ -1861,15 +1877,14 @@ mod tests {
     async fn a_daemon_that_dies_during_a_start_has_said_so_before() {
         let fake = Fake::saved();
         let vm = vm("dies-starting", &fake, "");
-        fake.delay("start", Duration::from_millis(100));
+        fake.delay("start", Duration::from_millis(200));
         let (s, progress) = (session("a", true), quiet());
         let next = tokio::select! {
             _ = vm.start(&s, "", &progress) => unreachable!(),
-            () = tokio::time::sleep(Duration::from_millis(50)) => crate::testing::vm("dies-starting", &fake, ""),
+            () = until(|| asked(&fake, "start")) => crate::testing::vm("dies-starting", &fake, ""),
         };
         // The hypervisor goes on with the start.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(fake.state().on);
+        until(|| fake.state().on).await;
         next.tick(GONE).await;
         assert_eq!(next.state().ours.as_deref(), Some("1"));
         next.state().gone_since = Some(ago(2));
