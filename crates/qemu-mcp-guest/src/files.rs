@@ -1,10 +1,13 @@
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use qemu_mcp_proto::{FileDone, FileEntry};
 use sha2::{Digest, Sha256};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
 use crate::session::{Answer, Call, fault, value};
 use crate::system::hex;
@@ -44,18 +47,33 @@ pub fn write(call: &Call, path: &str) -> Answer {
         let _ = std::fs::remove_file(&part);
     }
     let done = result.map_err(|e| fault(format!("cannot write {path}: {e}")))?;
-    std::fs::rename(&part, &target).map_err(|e| {
+    rename(&part, &target).map_err(|e| {
         let _ = std::fs::remove_file(&part);
         fault(format!("cannot replace {path}: {e}"))
     })?;
     value(done)
 }
 
+/// A virus scanner may hold a new file for a moment.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match std::fs::rename(from, to) {
+            Err(e) if is_in_use(&e) => std::thread::sleep(Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+fn is_in_use(e: &std::io::Error) -> bool {
+    [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION].iter().any(|code| e.raw_os_error() == Some(code.0 as i32))
+}
+
 pub fn receive(call: &Call, path: &Path) -> std::io::Result<FileDone> {
     let mut file = File::create(path)?;
     let mut hash = Sha256::new();
     let mut size = 0;
-    while let Ok(bytes) = call.incoming.recv() {
+    while let Some(bytes) = call.next_bytes() {
         hash.update(&bytes);
         size += bytes.len() as u64;
         file.write_all(&bytes)?;
@@ -72,14 +90,18 @@ pub fn modified_ms(meta: &Metadata) -> i64 {
     time.map_or(0, |d| d.as_millis() as i64)
 }
 
-pub fn list(path: &str, pattern: Option<&str>, recursive: bool, max: usize) -> Answer {
+pub fn list(call: &Call, path: &str, pattern: Option<&str>, recursive: bool, max: usize) -> Answer {
     // "C:" alone means the current folder of that drive.
     let root = if path.ends_with(':') { format!("{path}\\") } else { path.to_owned() };
-    let pattern = pattern.map(str::to_lowercase);
+    // In Windows *.* also means names without a dot.
+    let pattern = pattern.filter(|p| *p != "*.*").map(str::to_lowercase);
     let mut found = Vec::new();
     let mut folders = vec![PathBuf::from(&root)];
     let mut first = true;
     while let Some(folder) = folders.pop() {
+        if call.is_cancelled() {
+            break;
+        }
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
             Err(e) if first => return Err(fault(format!("cannot list {path}: {e}"))),
@@ -90,6 +112,7 @@ pub fn list(path: &str, pattern: Option<&str>, recursive: bool, max: usize) -> A
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let Ok(meta) = entry.metadata() else { continue };
+            // Not into links to other folders, which could lead in circles.
             if recursive && meta.is_dir() {
                 folders.push(entry.path());
             }
@@ -99,7 +122,7 @@ pub fn list(path: &str, pattern: Option<&str>, recursive: bool, max: usize) -> A
             }
             found.push(FileEntry {
                 path: entry.path().to_string_lossy().into_owned(),
-                dir: meta.is_dir(),
+                dir: meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                 size: meta.len(),
                 modified_ms: modified_ms(&meta),
             });

@@ -1,14 +1,22 @@
+use std::os::windows::io::IntoRawHandle;
+use std::process::Child;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qemu_mcp_proto::{Info, VERSION};
 use sha2::{Digest, Sha256};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, SYSTEMTIME};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE,
+    SYSTEMTIME,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GetTickCount64, SetSystemTime};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetProcessId, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
+    NORMAL_PRIORITY_CLASS, OpenProcessToken, ProcessMemoryPriority, SetPriorityClass, SetProcessInformation,
+};
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
@@ -16,28 +24,75 @@ use windows::core::{HSTRING, w};
 
 use crate::session::{Answer, fault, value};
 
-/// Coordinates have to be real pixels, or they would not match the host's screenshots.
+/// Something of Windows that is closed when nobody needs it any more.
+pub struct Handle(pub HANDLE);
+
+// SAFETY: these handles of files, processes and the like may be used from every thread.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and still open.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl From<Child> for Handle {
+    fn from(child: Child) -> Self {
+        Self(HANDLE(child.into_raw_handle()))
+    }
+}
+
+impl Handle {
+    pub fn try_clone(&self) -> windows::core::Result<Self> {
+        let mut copy = HANDLE::default();
+        // SAFETY: the pointer belongs to a local variable, and the handle is open.
+        unsafe {
+            let here = GetCurrentProcess();
+            DuplicateHandle(here, self.0, here, &mut copy, 0, false, DUPLICATE_SAME_ACCESS)?;
+        }
+        Ok(Self(copy))
+    }
+
+    /// Of a process.
+    pub fn pid(&self) -> u32 {
+        // SAFETY: the handle is open.
+        unsafe { GetProcessId(self.0) }
+    }
+}
+
 pub fn prepare_process() {
-    // SAFETY: called once, before any window or thread exists.
+    // SAFETY: called once, before any window or thread exists. The pointer belongs to a
+    // local variable of the size that is passed.
     unsafe {
+        // Coordinates have to be real pixels, or they would not match the host's screenshots.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // The Task Scheduler starts programs below normal priority, and all that the helper
+        // starts would inherit that.
+        let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        let memory = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_NORMAL };
+        let size = size_of_val(&memory) as u32;
+        let _ = SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority, (&raw const memory).cast(), size);
     }
     // Keeps the hash of the program that runs, also after an update has replaced the file.
     std::thread::spawn(own_hash);
 }
 
 pub fn is_only_instance() -> bool {
-    for _ in 0..30 {
+    for _ in 0..150 {
         // SAFETY: the name is a constant. The handle is kept on purpose, until the process ends.
         unsafe {
-            let Ok(mutex) = CreateMutexW(None, false, w!("Local\\qemu-mcp-guest")) else { return true };
-            if GetLastError() != ERROR_ALREADY_EXISTS {
-                return true;
+            // Without the rights of the other helper this fails: then there is one as well.
+            if let Ok(mutex) = CreateMutexW(None, false, w!("Local\\qemu-mcp-guest")) {
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    return true;
+                }
+                let _ = CloseHandle(mutex);
             }
-            let _ = CloseHandle(mutex);
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(100));
     }
     false
 }
@@ -101,21 +156,16 @@ fn os_name() -> String {
 pub fn is_elevated() -> bool {
     let mut token = HANDLE::default();
     let mut elevation = TOKEN_ELEVATION::default();
-    let mut size = 0;
+    let mut size = size_of::<TOKEN_ELEVATION>() as u32;
     // SAFETY: the pointers belong to local variables of the sizes that are passed.
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
             return false;
         }
-        let result = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some((&raw mut elevation).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
-        let _ = CloseHandle(token);
-        result.is_ok() && elevation.TokenIsElevated != 0
+        let token = Handle(token);
+        let to = (&raw mut elevation).cast();
+        GetTokenInformation(token.0, TokenElevation, Some(to), size, &mut size).is_ok()
+            && elevation.TokenIsElevated != 0
     }
 }
 

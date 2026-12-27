@@ -65,11 +65,8 @@ fn start_worker() -> Queue {
 
 /// `hwnd` 0 means the window in front.
 pub fn tree(hwnd: i64, depth: u32, filter: Option<String>, max: usize) -> Answer {
+    let hwnd = Some(hwnd).filter(|h| *h != 0).or_else(window::front).ok_or_else(|| fault("no window is open"))?;
     on_worker(move |worker| {
-        let hwnd = if hwnd == 0 { window::foreground() } else { hwnd };
-        if hwnd == 0 {
-            return Err(fault("no window is in front"));
-        }
         let root = worker.automation.element_from_handle(Handle::from(hwnd as isize)).map_err(fault)?;
         let walker = worker.automation.get_control_view_walker().map_err(fault)?;
         // Old references end here: they belong to a picture of the window that is outdated.

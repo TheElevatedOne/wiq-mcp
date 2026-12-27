@@ -1,17 +1,23 @@
 //! Reads requests from the port and answers each one on a thread of its own.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use qemu_mcp_proto::{Decoder, Fault, Frame, MAX_PAYLOAD, Op, PROTOCOL, VERSION, encode};
+use qemu_mcp_proto::{Decoder, Fault, Frame, MAX_HEADER, MAX_PAYLOAD, Op, PROTOCOL, VERSION, encode};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::port::Port;
 use crate::{files, input, jobs, launch, ocr, state, system, tunnel, ui, update, window};
+
+/// A file may come faster than the disk takes it.
+const MOST_WAITING: usize = 64 << 20;
+
+/// After this time of refused writes nobody is there who could want an answer.
+const HOST_PATIENCE: Duration = Duration::from_secs(2);
 
 pub type Answer = Result<Value, Fault>;
 
@@ -29,7 +35,21 @@ pub fn value(value: impl Serialize) -> Answer {
 
 struct Running {
     bytes: Option<Sender<Vec<u8>>>,
+    /// How many of them the handler has not taken yet.
+    waiting: Arc<AtomicUsize>,
+    is_file: bool,
     cancelled: Arc<AtomicBool>,
+    /// Interrupts what the handler waits for.
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Running {
+    fn cancel(self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(stop) = self.stop {
+            stop();
+        }
+    }
 }
 
 struct Link {
@@ -39,14 +59,30 @@ struct Link {
 }
 
 impl Link {
+    fn running(&self) -> MutexGuard<'_, HashMap<u64, Running>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn send(&self, frame: &Frame) -> Result<(), Fault> {
+        self.send_bytes(&encode(frame))
+    }
+
+    fn send_bytes(&self, bytes: &[u8]) -> Result<(), Fault> {
         let _one_at_a_time = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        self.port.write_all(&encode(frame)).map_err(fault)
+        self.port.write_all(bytes, HOST_PATIENCE).map_err(fault)
     }
 
     fn cancel_all(&self) {
-        for (_, running) in self.running.lock().unwrap().drain() {
-            running.cancelled.store(true, Ordering::Release);
+        let all: Vec<Running> = self.running().drain().map(|(_, running)| running).collect();
+        all.into_iter().for_each(Running::cancel);
+    }
+
+    /// Keeps the memory small when the host is faster than the disk. A program behind a
+    /// tunnel may never take its bytes, so it does not hold up the other requests.
+    fn wait_for_the_disk(&self, id: u64) {
+        let is_behind = |r: &Running| r.is_file && r.waiting.load(Ordering::Acquire) > MOST_WAITING;
+        while self.running().get(&id).is_some_and(is_behind) {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -55,14 +91,32 @@ impl Link {
 pub struct Call {
     id: u64,
     link: Arc<Link>,
-    /// Bytes from the host. Ends when the host has sent all of them or has gone.
-    pub incoming: Receiver<Vec<u8>>,
-    pub cancelled: Arc<AtomicBool>,
+    incoming: Receiver<Vec<u8>>,
+    waiting: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Call {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Runs `stop` when the host cancels, for handlers that wait for something else.
+    pub fn on_cancel(&self, stop: impl FnOnce() + Send + 'static) {
+        let mut all = self.link.running();
+        if let Some(running) = all.get_mut(&self.id) {
+            running.stop = Some(Box::new(stop));
+            return;
+        }
+        drop(all);
+        stop();
+    }
+
+    /// The next bytes from the host. `None` when it has sent all of them or has gone.
+    pub fn next_bytes(&self) -> Option<Vec<u8>> {
+        let bytes = self.incoming.recv().ok()?;
+        self.waiting.fetch_sub(bytes.len(), Ordering::AcqRel);
+        (!self.is_cancelled()).then_some(bytes)
     }
 
     pub fn send(&self, bytes: &[u8]) -> Result<(), Fault> {
@@ -92,6 +146,13 @@ impl ByteSender {
         }
         Ok(())
     }
+
+    /// Nobody wants the bytes of the host any more, so `next_bytes` ends.
+    pub fn end_input(&self) {
+        if let Some(running) = self.link.running().get_mut(&self.id) {
+            running.bytes = None;
+        }
+    }
 }
 
 /// Serves the port until it disappears. A host that disconnects is no reason to stop.
@@ -101,24 +162,27 @@ pub fn run(port: Port) {
     let mut buffer = vec![0; 256 * 1024];
     let mut failures = 0;
     // Tells a host that still waits for answers of an earlier helper that they will not come.
-    let _ = link.send(&Frame::Hello { protocol: PROTOCOL, version: VERSION.into(), nonce: 0 });
-    while failures < 40 {
+    let hello = encode(&Frame::Hello { protocol: PROTOCOL, version: VERSION.into(), nonce: 0 });
+    let _ = link.port.write_all(&hello, Duration::ZERO);
+    while failures < 10 {
         match link.port.read(&mut buffer) {
-            Ok(0) | Err(_) => {
-                failures += 1;
-                std::thread::sleep(Duration::from_millis(250));
-                continue;
-            }
-            Ok(n) => {
+            Ok(Some(n)) => {
                 failures = 0;
                 decoder.push(&buffer[..n]);
+                while let Some(frame) = decoder.next_frame() {
+                    receive(&link, frame);
+                }
+            }
+            silence => {
+                // The next host knows nothing of the requests of this one, and the rest of
+                // its last message will never come.
+                link.cancel_all();
+                decoder = Decoder::default();
+                failures += u32::from(silence.is_err());
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
-        while let Some(frame) = decoder.next_frame() {
-            receive(&link, frame);
-        }
     }
-    link.cancel_all();
 }
 
 fn receive(link: &Arc<Link>, frame: Frame) {
@@ -130,33 +194,29 @@ fn receive(link: &Arc<Link>, frame: Frame) {
         }
         Frame::Request { id, op } => {
             let (bytes, incoming) = channel();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let running = Running { bytes: Some(bytes), cancelled: cancelled.clone() };
-            link.running.lock().unwrap().insert(id, running);
-            let call = Call { id, link: link.clone(), incoming, cancelled };
-            let link = link.clone();
-            std::thread::spawn(move || {
-                let name = format!("{op:?}");
-                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&call, op)));
-                let answer = answer.unwrap_or_else(|_| {
-                    let name = name.split([' ', '{']).next().unwrap_or_default().to_owned();
-                    Err(fault(format!("the helper crashed during {name}")))
-                });
-                link.running.lock().unwrap().remove(&id);
-                if call.is_cancelled() {
-                    return;
-                }
-                let _ = link.send(&match answer {
-                    Ok(value) => Frame::Reply { id, value },
-                    Err(fault) => Frame::Failed { id, fault },
-                });
-            });
+            let (cancelled, waiting) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+            let is_file = matches!(op, Op::FileWrite { .. } | Op::Update { .. });
+            let running = Running {
+                bytes: Some(bytes),
+                waiting: waiting.clone(),
+                is_file,
+                cancelled: cancelled.clone(),
+                stop: None,
+            };
+            link.running().insert(id, running);
+            let call = Call { id, link: link.clone(), incoming, waiting, cancelled };
+            if let Err(e) = std::thread::Builder::new().spawn(move || serve(&call, op)) {
+                link.running().remove(&id);
+                let _ = link.send(&Frame::Failed { id, fault: fault(e) });
+            }
         }
         Frame::Data { id, end, bytes } => {
-            if let Some(running) = link.running.lock().unwrap().get_mut(&id) {
+            link.wait_for_the_disk(id);
+            if let Some(running) = link.running().get_mut(&id) {
                 if let Some(to) = &running.bytes
                     && !bytes.is_empty()
                 {
+                    running.waiting.fetch_add(bytes.len(), Ordering::AcqRel);
                     let _ = to.send(bytes);
                 }
                 if end {
@@ -165,12 +225,33 @@ fn receive(link: &Arc<Link>, frame: Frame) {
             }
         }
         Frame::Cancel { id } => {
-            if let Some(running) = link.running.lock().unwrap().remove(&id) {
-                running.cancelled.store(true, Ordering::Release);
+            let running = link.running().remove(&id);
+            if let Some(running) = running {
+                running.cancel();
             }
         }
         Frame::Reply { .. } | Frame::Failed { .. } => {}
     }
+}
+
+fn serve(call: &Call, op: Op) {
+    let id = call.id;
+    let name = format!("{op:?}");
+    let name = name.split([' ', '{']).next().unwrap_or_default().to_owned();
+    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(call, op)));
+    let answer = answer.unwrap_or_else(|_| Err(fault(format!("the helper crashed during {name}"))));
+    call.link.running().remove(&id);
+    if call.is_cancelled() {
+        return;
+    }
+    let mut bytes = encode(&match answer {
+        Ok(value) => Frame::Reply { id, value },
+        Err(fault) => Frame::Failed { id, fault },
+    });
+    if bytes.len() > MAX_HEADER {
+        bytes = encode(&Frame::Failed { id, fault: fault(format!("the answer to {name} is too large")) });
+    }
+    let _ = call.link.send_bytes(&bytes);
 }
 
 fn answer(call: &Call, op: Op) -> Answer {
@@ -185,19 +266,19 @@ fn answer(call: &Call, op: Op) -> Answer {
         Op::JobKill { job } => jobs::kill(job),
         Op::JobList => jobs::list(),
         Op::Launch { program, args, cwd, env, limited, window_wait_ms } => {
-            launch::launch(call, launch::What { program, args, cwd, env, limited }, window_wait_ms)
+            launch::launch(call, launch::What { program, args, cwd, env }, limited, window_wait_ms)
         }
         Op::Windows => value(window::list()),
         Op::WindowAct { hwnd, act } => window::act(hwnd, act),
         Op::UiTree { hwnd, depth, filter, max } => ui::tree(hwnd, depth, filter, max),
         Op::UiAct { reference, act, value } => ui::act(reference, act, value),
         Op::Ocr { area } => ocr::read(area),
-        Op::TypeText { text } => input::type_text(&text),
+        Op::TypeText { text } => input::type_text(call, &text),
         Op::ClipboardGet => input::clipboard_get(),
         Op::ClipboardSet { text } => input::clipboard_set(&text),
         Op::FileRead { path, offset, max } => files::read(call, &path, offset, max),
         Op::FileWrite { path } => files::write(call, &path),
-        Op::FileList { path, pattern, recursive, max } => files::list(&path, pattern.as_deref(), recursive, max),
+        Op::FileList { path, pattern, recursive, max } => files::list(call, &path, pattern.as_deref(), recursive, max),
         Op::State { folders, registry } => state::record(call, &folders, &registry),
         Op::TcpOpen { port } => tunnel::tcp(call, port),
         Op::PipeOpen { program, args, cwd } => tunnel::pipe(call, &program, &args, cwd.as_deref()),
