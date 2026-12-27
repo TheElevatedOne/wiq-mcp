@@ -170,10 +170,7 @@ pub trait Backend: Send + Sync {
 
 pub fn open(name: &str, config: &VmConfig) -> Result<Arc<dyn Backend>> {
     Ok(match config.backend {
-        BackendKind::Libvirt => Arc::new(Libvirt::new(
-            config.uri.as_deref().unwrap_or("qemu:///system"),
-            config.domain.as_deref().unwrap_or(name),
-        )),
+        BackendKind::Libvirt => Arc::new(Libvirt::new(config.uri(), config.domain.as_deref().unwrap_or(name))),
         BackendKind::Qmp => match &config.socket {
             Some(socket) => Arc::new(Qmp::new(expand(socket))),
             None => bail!("backend = \"qmp\" needs `socket`"),
