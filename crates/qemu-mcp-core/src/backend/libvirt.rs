@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -9,12 +9,17 @@ use serde_json::{Value, json};
 use virt::connect::Connect;
 use virt::domain::{Domain, DomainRunningReason, DomainState, DomainStateReason};
 use virt::enumutil::Enum;
+use virt::error::ErrorNumber;
 use virt::stream::Stream;
 use virt::sys;
 
 use super::media::{self, Medium};
 use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return, wait_for_release};
 use crate::reply::hinted;
+
+/// What does not fit into the buffer of its socket (about 200 KB) libvirt sends to the guest agent
+/// from the beginning again and again, and the agent then answers nobody.
+const LONGEST_FOR_AGENT: usize = 160 * 1024;
 
 pub struct Libvirt {
     uri: String,
@@ -132,42 +137,18 @@ impl Libvirt {
     /// Snapshot with disk and memory in files of their own. This also works for UEFI guests
     /// whose variables are raw, which libvirt refuses to snapshot internally.
     pub fn checkpoint_create(&self, name: &str, description: &str) -> Result<()> {
-        let xml = self.xml(false)?;
-        let doc = roxmltree::Document::parse(&xml)?;
-        let mut disks = String::new();
-        let mut folder = None;
-        for disk in doc.descendants().filter(|n| n.has_tag_name("disk")) {
-            let child = |tag| disk.children().find(|c| c.has_tag_name(tag));
-            let Some(target) = child("target").and_then(|t| t.attribute("dev")) else { continue };
-            let file = child("source").and_then(|s| s.attribute("file"));
-            let writable = disk.attribute("device").unwrap_or("disk") == "disk" && child("readonly").is_none();
-            match file {
-                Some(file) if writable => {
-                    let path = std::path::Path::new(file);
-                    let dir = path.parent().context("the disk has no folder")?;
-                    let stem = path.file_name().unwrap_or_default().to_string_lossy();
-                    let stem = stem.split('.').next().unwrap_or("disk");
-                    let new = dir.join(format!("{stem}.{name}.qcow2"));
-                    folder.get_or_insert_with(|| (dir.to_owned(), stem.to_owned()));
-                    disks += &format!(
-                        "<disk name='{target}' snapshot='external'><source file='{}'/></disk>",
-                        escape(&new.to_string_lossy())
-                    );
-                }
-                None if writable => bail!("disk {target} is not a file. Checkpoints need file-based disks"),
-                _ => disks += &format!("<disk name='{target}' snapshot='no'/>"),
-            }
+        let domain = self.domain()?;
+        if !domain.is_active().map_err(plain)? {
+            return Err(hinted(
+                "the VM is off, and a checkpoint holds the memory of a running one",
+                "call vm_start first",
+            ));
         }
-        let (dir, stem) = folder.context("the VM has no disk that could be saved")?;
-        let memory = dir.join(format!("{stem}.{name}.mem"));
-        let xml = format!(
-            "<domainsnapshot><name>{}</name><description>{}</description>\
-             <memory snapshot='external' file='{}'/><disks>{disks}</disks></domainsnapshot>",
-            escape(name),
-            escape(description),
-            escape(&memory.to_string_lossy())
-        );
-        self.domain()?.create_snapshot_xml(&xml, sys::VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC).map_err(plain)?;
+        if self.checkpoints()?.iter().any(|c| c.name == name) {
+            bail!("there is already a checkpoint \"{name}\". Take another name, or delete that one first");
+        }
+        let xml = checkpoint_xml(&domain.xml_desc(0).map_err(plain)?, name, description)?;
+        domain.create_snapshot_xml(&xml, sys::VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC).map_err(plain)?;
         Ok(())
     }
 
@@ -325,11 +306,21 @@ impl Backend for Libvirt {
     }
 
     fn agent(&self, command: &str, arguments: Value, timeout_s: i32) -> Result<Value> {
-        let text = self
-            .domain()?
-            .qemu_agent_command(&command_json(command, arguments), timeout_s, 0)
-            .map_err(|e| anyhow!("the guest agent does not answer: {}", e.message()))?;
-        unwrap_return(command, &text)
+        let text = command_json(command, arguments);
+        if text.len() > LONGEST_FOR_AGENT {
+            return Err(hinted(
+                format!("{} KB are too long for one command to the guest agent", text.len() / 1024),
+                "write a long script into a file with file_write, and run that file",
+            ));
+        }
+        let answer = self.domain()?.qemu_agent_command(&text, timeout_s, 0).map_err(|e| match e.code() {
+            // What the agent itself says stands at the end.
+            Enum::Known(ErrorNumber::AgentCommandFailed) => {
+                anyhow!("{}", e.message().split_once("': ").map_or(e.message(), |(_, own)| own))
+            }
+            _ => anyhow!("the guest agent does not answer: {}", e.message()),
+        })?;
+        unwrap_return(command, &answer)
     }
 
     fn open_channel(&self, name: &str) -> Result<ChannelIo> {
@@ -433,6 +424,61 @@ impl Backend for Libvirt {
     }
 }
 
+/// A new file beside each disk that the VM writes to, and one for its memory. Refuses what
+/// libvirt could put into a checkpoint but not restore.
+fn checkpoint_xml(vm: &str, name: &str, description: &str) -> Result<String> {
+    let doc = roxmltree::Document::parse(vm)?;
+    let mut disks = String::new();
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    let mut memory = None;
+    for disk in doc.descendants().filter(|n| n.has_tag_name("disk")) {
+        let child = |tag| disk.children().find(|c| c.has_tag_name(tag));
+        let Some(target) = child("target").and_then(|t| t.attribute("dev")) else { continue };
+        if disk.attribute("type") != Some("file") {
+            bail!("disk {target} is not a file. Checkpoints need file-based disks");
+        }
+        let is_disk = disk.attribute("device").unwrap_or("disk") == "disk";
+        let file = child("source").and_then(|s| s.attribute("file")).map(Path::new).filter(|_| is_disk);
+        let Some(file) = file else {
+            disks += &format!("<disk name='{target}' snapshot='no'/>");
+            continue;
+        };
+        // The files of a restore are called like the old ones, with a number as the ending.
+        if old.contains(&file.with_extension("")) {
+            bail!(
+                "{} has the same name as another disk up to its ending. Checkpoints need to rename it",
+                file.display()
+            );
+        }
+        old.push(file.with_extension(""));
+        if child("readonly").is_some() {
+            disks += &format!("<disk name='{target}' snapshot='no'/>");
+            continue;
+        }
+        let stem = file.file_name().unwrap_or_default().to_string_lossy();
+        let stem = stem.split('.').next().unwrap_or("disk");
+        let beside = |stem: &str, ending: &str| file.with_file_name(format!("{stem}.{name}.{ending}"));
+        let mut place = beside(stem, "qcow2");
+        if new.contains(&place) {
+            place = beside(&format!("{stem}-{target}"), "qcow2");
+        }
+        memory.get_or_insert_with(|| beside(stem, "mem"));
+        disks += &format!(
+            "<disk name='{target}' snapshot='external'><source file='{}'/></disk>",
+            escape(&place.to_string_lossy())
+        );
+        new.push(place);
+    }
+    let memory = memory.context("the VM has no disk that could be saved")?;
+    Ok(format!(
+        "<domainsnapshot><name>{}</name><description>{}</description>\
+         <memory snapshot='external' file='{}'/><disks>{disks}</disks></domainsnapshot>",
+        escape(name),
+        escape(description),
+        escape(&memory.to_string_lossy())
+    ))
+}
+
 /// The USB devices in a definition that this program has attached.
 fn ours_among(xml: &str) -> Result<Vec<UsbAddress>> {
     let doc = roxmltree::Document::parse(xml)?;
@@ -531,6 +577,35 @@ mod tests {
             "<hostdev type='usb'><source><address bus='1' device='4'/></source><alias name='hostdev0'/></hostdev>";
         let xml = format!("<domain><devices>{other}{shown}</devices></domain>");
         assert_eq!(ours_among(&xml).unwrap(), [mine]);
+    }
+
+    #[test]
+    fn a_checkpoint_has_one_file_for_each_disk() {
+        let disk = |target: &str, file: &str, more: &str| {
+            let file = escape(file);
+            format!("<disk type='file' device='disk'><source file='{file}'/><target dev='{target}'/>{more}</disk>")
+        };
+        let cd = "<disk type='file' device='cdrom'><source file='/iso/a.iso'/><target dev='sdz'/><readonly/></disk>";
+        let empty = "<disk type='file' device='cdrom'><target dev='sdy'/><readonly/></disk>";
+        let make = |disks: &[&str]| checkpoint_xml(&format!("<domain>{}</domain>", disks.concat()), "x", "a < b");
+        let (a, b) = (disk("sda", "/vm/win's.qcow2", ""), disk("sdb", "/vm/win's.data.qcow2", ""));
+        let fixed = disk("sdc", "/vm/fixed.img", "<readonly/>");
+        let xml = make(&[&a, cd, &b, empty, &fixed]).unwrap();
+        for part in [
+            "<description>a &lt; b</description><memory snapshot='external' file='/vm/win&apos;s.x.mem'/>",
+            "<disk name='sda' snapshot='external'><source file='/vm/win&apos;s.x.qcow2'/></disk>",
+            "<disk name='sdb' snapshot='external'><source file='/vm/win&apos;s-sdb.x.qcow2'/></disk>",
+            "<disk name='sdc' snapshot='no'/>",
+            "<disk name='sdy' snapshot='no'/>",
+            "<disk name='sdz' snapshot='no'/>",
+        ] {
+            assert!(xml.contains(part), "{part} is not in {xml}");
+        }
+        assert!(make(&[&a, &disk("sdb", "/vm/win's.raw", "")]).is_err());
+        assert!(
+            make(&[&a, "<disk type='block' device='disk'><source dev='/dev/x'/><target dev='sdb'/></disk>"]).is_err()
+        );
+        assert!(make(&[cd, &fixed]).is_err());
     }
 
     #[test]
