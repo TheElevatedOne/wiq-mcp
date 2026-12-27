@@ -278,6 +278,9 @@ pub async fn launch(cx: &Context, args: LaunchArgs) -> Result<Reply> {
             "{} ended at once with exit code {code}. It may have passed the work to a program that was already running.",
             args.program
         ),
+        (None, None) if launched.pid == 0 => {
+            "Started. Windows has passed it to a program that was already running, and no window has changed.".into()
+        }
         (None, None) => format!("Started as process {}, but no window has appeared yet.", launched.pid),
     };
     screen::look(cx, &vm, Reply::text(text)).await

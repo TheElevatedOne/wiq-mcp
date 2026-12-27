@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use crate::backend::{Power, on};
 use crate::config::{Guarded, check_inside, expand};
 use crate::daemon::Daemon;
 use crate::ipc::Session;
@@ -199,10 +200,11 @@ pub async fn call(cx: &Context, name: &str, args: Value) -> Reply {
     let vm = cx.daemon.vm(vm_name.as_deref()).ok();
     let log = vm.as_ref().and_then(|vm| vm.log());
     let _using = vm.as_ref().map(|vm| vm.using(&cx.session));
-    let mut reply = match dispatch(cx, name, args.clone()).await {
-        Ok(reply) => reply,
-        Err(error) => Reply::failure(&error),
+    let result = match cx.check_awake(name, vm.as_deref()).await {
+        Ok(()) => dispatch(cx, name, args.clone()).await,
+        Err(error) => Err(error),
     };
+    let mut reply = result.unwrap_or_else(|error| Reply::failure(&error));
     let Some(vm) = vm else { return reply };
     if cx.depth == 0 {
         let events = {
@@ -252,6 +254,21 @@ impl Context {
         let vm = self.daemon.vm(name.as_deref())?;
         vm.check_holder(&self.session)?;
         Ok(vm)
+    }
+
+    /// Nothing inside a paused VM answers, and finding that out by waiting takes long.
+    async fn check_awake(&self, tool: &str, vm: Option<&Vm>) -> Result<()> {
+        let needs_guest = !tool.starts_with("vm_") && !matches!(tool, "screenshot" | "usb" | "batch");
+        let Some(vm) = vm.filter(|vm| needs_guest && vm.check_holder(&self.session).is_ok()) else { return Ok(()) };
+        let state = on(&vm.backend, |b| Ok((b.power()?, b.why_paused()))).await;
+        // While it is being saved it is paused as well, and says so itself.
+        if let Ok((Power::Paused, why)) = state
+            && !vm.state().closing
+        {
+            let why = why.map_or(String::new(), |why| format!(": {why}"));
+            return Err(hinted(format!("{} is paused{why}", vm.name), "call vm_pause with on=false"));
+        }
+        Ok(())
     }
 
     fn any_vm(&self, name: &Option<String>) -> Result<Arc<Vm>> {

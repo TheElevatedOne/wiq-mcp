@@ -81,6 +81,8 @@ cargo build --release --target x86_64-pc-windows-gnu -p qemu-mcp-guest
    qemu-mcp doctor win11
    ```
 
+   Run `setup` again after an update of qemu-mcp. It changes only what is missing.
+
 3. Tell Claude Code about it:
 
    ```sh

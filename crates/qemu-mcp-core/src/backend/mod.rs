@@ -138,6 +138,11 @@ pub trait Backend: Send + Sync {
         Ok(false)
     }
 
+    /// If something else than a request has paused the VM: what.
+    fn why_paused(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the present run began with a boot. libvirt boots by itself if a saved state is
     /// incomplete.
     fn has_booted(&self) -> Result<bool> {
