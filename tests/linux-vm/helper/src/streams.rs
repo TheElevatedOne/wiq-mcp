@@ -6,6 +6,7 @@ use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
+use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
 
 use qemu_mcp_proto::{FileDone, FileEntry};
@@ -103,9 +104,7 @@ pub fn tcp(call: &Call, port: u16) -> Answer {
     let from_guest = std::thread::spawn(move || copy(reading, &sender));
     pump(call, &stream, || from_guest.is_finished());
     let _ = stream.shutdown(Shutdown::Write);
-    while !from_guest.is_finished() && !call.is_cancelled() {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_the_rest(call, &from_guest);
     let _ = stream.shutdown(Shutdown::Both);
     value(())
 }
@@ -123,8 +122,16 @@ pub fn pipe(call: &Call, program: &str, args: &[String], cwd: Option<&str>) -> A
     let sender = call.sender();
     let from_guest = std::thread::spawn(move || copy(stdout, &sender));
     pump(call, stdin, || from_guest.is_finished());
+    wait_for_the_rest(call, &from_guest);
     let _ = child.kill();
     value(child.wait().ok().and_then(|s| s.code()))
+}
+
+/// What is behind a tunnel may still answer after its input has ended.
+fn wait_for_the_rest(call: &Call, from_guest: &JoinHandle<()>) {
+    while !from_guest.is_finished() && !call.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn pump(call: &Call, mut to: impl Write, over: impl Fn() -> bool) {

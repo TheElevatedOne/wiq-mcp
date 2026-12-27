@@ -5,9 +5,13 @@ mod agent;
 mod channel;
 mod checkpoint;
 mod input;
+mod network;
 mod power;
+mod qmp;
 mod screen;
 mod ssh;
+mod tunnel;
+mod usb;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -16,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use qemu_mcp_core::backend::{self, Power, on};
-use qemu_mcp_core::config::Config;
+use qemu_mcp_core::config::{BackendKind, Config};
 use qemu_mcp_core::guest::Guest;
 use qemu_mcp_core::guest::agent::Agent;
 use qemu_mcp_proto::FileEntry;
@@ -26,9 +30,13 @@ fn dir() -> PathBuf {
     std::env::var_os("QEMU_MCP_TEST_DIR").map(PathBuf::from).expect("run this with tests/linux-vm/vm.sh test")
 }
 
-/// A VM of the test config, whatever state it is in.
+/// A VM of the test configs, whatever state it is in.
 fn guest(name: &str) -> Result<Arc<Guest>> {
-    let (name, config) = Config::load()?.pick(Some(name))?;
+    let config = match std::fs::read_to_string(dir().join(format!("{name}.toml"))) {
+        Ok(text) => Config::parse(&text)?,
+        Err(_) => Config::load()?,
+    };
+    let (name, config) = config.pick(Some(name))?;
     Ok(Arc::new(Guest::new(backend::open(&name, &config)?, config)))
 }
 
@@ -55,12 +63,17 @@ async fn wait_for(what: &str, limit: Duration, is_so: impl AsyncFn() -> bool) ->
     Ok(begin.elapsed())
 }
 
-/// A shell command through the guest agent, the way in that does not depend on the helper.
+/// A shell command through the guest agent, the way in that does not depend on the helper. A
+/// plain QEMU has none, so there it goes over ssh.
 async fn sh(guest: &Guest, command: &str) -> Result<String> {
-    let args = ["-c".to_owned(), command.to_owned()];
-    let agent = Agent(guest.backend.clone());
-    let output = tokio::time::timeout(Duration::from_secs(120), agent.exec("/bin/sh", &args)).await;
-    output.context("no end after two minutes")??.ok(command).with_context(|| format!("in the guest: {command}"))
+    let work = async {
+        if guest.config.backend == BackendKind::Qmp {
+            return guest.ssh().output(command).await;
+        }
+        Agent(guest.backend.clone()).exec("/bin/sh", &["-c".to_owned(), command.to_owned()]).await
+    };
+    let output = tokio::time::timeout(Duration::from_secs(120), work).await.context("no end after two minutes")??;
+    output.ok(command).with_context(|| format!("in the guest: {command}"))
 }
 
 /// Bytes that nobody can guess or compress.
@@ -94,8 +107,13 @@ async fn files_go_there_and_back(guest: &Guest) -> Result<()> {
         assert!(sh(guest, &format!("sha256sum \"{file}\"")).await?.starts_with(&sent.sha256));
     }
     guest.write_file(file, noise(3_000_000).as_slice()).await?;
-    assert_eq!(read(guest, file, Some(1000)).await?.len(), 1000);
+    let all = read(guest, file, None).await?;
+    assert!(read(guest, file, Some(1000)).await? == all[..1000]);
+    assert!(guest.read_end(file, 1000).await? == all[all.len() - 1000..]);
+    assert!(guest.read_end(file, 1_500_000).await? == all[1_500_000..]);
+    assert!(guest.read_end(file, 4_000_000).await? == all);
     println!("{:#}", read(guest, "/no/such/file", None).await.unwrap_err());
+    println!("{:#}", guest.read_end("/no/such/file", 1000).await.unwrap_err());
     println!("{:#}", guest.write_file("/etc/passwd/x", noise(3_000_000).as_slice()).await.unwrap_err());
 
     let names = |found: Vec<FileEntry>| found.into_iter().map(|f| f.path).collect::<Vec<_>>();

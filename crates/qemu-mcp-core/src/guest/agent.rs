@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::Output;
+use super::{Output, Part};
 use crate::backend::{Backend, on};
 
 const READ_AT_ONCE: u64 = 512 * 1024;
@@ -57,7 +57,7 @@ impl Agent {
             bytes.extend_from_slice(part);
             Ok(())
         };
-        self.read(file, Some(MOST_OUTPUT), keep).await?;
+        self.read(file, Part::First(MOST_OUTPUT), keep).await?;
         if bytes.len() as u64 == MOST_OUTPUT {
             bytes.extend_from_slice(b"\n[the rest of the output was left out]\n");
         }
@@ -89,11 +89,23 @@ impl Agent {
         }
     }
 
-    /// Reads the file, or its first `max` bytes.
-    pub async fn read(&self, path: &str, max: Option<u64>, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    pub(super) async fn read(&self, path: &str, part: Part, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let handle = self.call("guest-file-open", json!({ "path": path, "mode": "rb" })).await?;
+        let seek = async |offset: u64, whence: &str| {
+            let place = json!({ "handle": handle, "offset": offset, "whence": whence });
+            let now = self.call("guest-file-seek", place).await?;
+            now["position"].as_u64().context("the guest agent returned no position")
+        };
         let result = async {
-            let mut left = max.unwrap_or(u64::MAX);
+            let mut left = u64::MAX;
+            match part {
+                Part::All => {}
+                Part::First(max) => left = max,
+                Part::Last(max) => {
+                    let size = seek(0, "end").await?;
+                    seek(size.saturating_sub(max) & !1, "set").await?;
+                }
+            }
             while left > 0 {
                 let count = left.min(READ_AT_ONCE);
                 let part = self.call("guest-file-read", json!({ "handle": handle, "count": count })).await?;

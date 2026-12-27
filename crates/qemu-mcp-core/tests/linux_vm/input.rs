@@ -26,7 +26,9 @@ struct Event {
 
 /// Everything that reaches `/dev/input` during `act`.
 async fn events(guest: &Guest, act: impl AsyncFnOnce() -> Result<()>) -> Result<Vec<Event>> {
-    sh(guest, "rm -f /tmp/events; nohup qemu-mcp-test-helper events /tmp/events > /dev/null 2>&1 & sleep 0.3").await?;
+    let record = "rm -f /tmp/events; nohup qemu-mcp-test-helper events /tmp/events > /dev/null 2>&1 & \
+                  until grep -q ready /tmp/events 2> /dev/null; do sleep 0.02; done";
+    sh(guest, record).await?;
     let result = act().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let text = sh(guest, "pkill -f '[h]elper events'; cat /tmp/events").await?;
@@ -48,19 +50,22 @@ async fn events(guest: &Guest, act: impl AsyncFnOnce() -> Result<()>) -> Result<
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs tests/linux-vm"]
 async fn every_character_arrives() -> Result<()> {
-    let guest = running("bios").await?;
+    check_characters(&*running("bios").await?, "bios").await
+}
+
+pub async fn check_characters(guest: &Guest, name: &str) -> Result<()> {
     let config = Config::load()?;
-    let (name, vm_config) = config.pick(Some("bios"))?;
+    let (name, vm_config) = config.pick(Some(name))?;
     let vm = Vm::new(name, vm_config, config.into())?;
     let read = "stty raw -echo; exec cat > /tmp/typed";
-    sh(&guest, &format!("rm -f /tmp/typed; openvt -f -c 5 -s -- sh -c '{read}'; sleep 0.5")).await?;
+    sh(guest, &format!("rm -f /tmp/typed; openvt -f -c 5 -s -- sh -c '{read}'; sleep 0.5")).await?;
     let text: String = (' '..='~').chain("\n\taAbB  !!".chars()).collect();
     let begin = Instant::now();
     type_on_host(&vm, &text).await?;
     let per_key = begin.elapsed().as_millis() / text.len() as u128;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let typed = sh(&guest, "cat /tmp/typed").await?;
-    sh(&guest, "fuser -k /dev/tty5; chvt 1; true").await?;
+    let typed = sh(guest, "cat /tmp/typed").await?;
+    sh(guest, "fuser -k /dev/tty5; chvt 1; true").await?;
     println!("typed {} characters, {per_key} ms each", text.len());
     assert_eq!(typed, text.replace('\n', "\r"));
     Ok(())
@@ -69,53 +74,19 @@ async fn every_character_arrives() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs tests/linux-vm"]
 async fn every_named_key_arrives() -> Result<()> {
-    let guest = running("bios").await?;
-    let names = [
-        "ctrl",
-        "rctrl",
-        "shift",
-        "rshift",
-        "alt",
-        "altgr",
-        "win",
-        "menu",
-        "enter",
-        "esc",
-        "tab",
-        "space",
-        "backspace",
-        "delete",
-        "insert",
-        "home",
-        "end",
-        "pageup",
-        "pagedown",
-        "up",
-        "down",
-        "left",
-        "right",
-        "capslock",
-        "numlock",
-        "scrolllock",
-        "printscreen",
-        "pause",
-        "plus",
-        "minus",
-        "f1",
-        "f9",
-        "f10",
-        "f11",
-        "f12",
-        "ctrl+shift+esc",
-        "win+r",
-        "ctrl+a",
-        "ctrl+alt+a",
-    ];
+    check_named_keys(&*running("bios").await?).await
+}
+
+pub async fn check_named_keys(guest: &Guest) -> Result<()> {
+    // Twice "scrolllock", because the first one stops the console.
+    let names = "ctrl rctrl shift rshift alt altgr win menu enter esc tab space backspace delete insert home end pageup \
+                 pagedown up down left right capslock numlock scrolllock scrolllock printscreen pause plus minus f1 f9 \
+                 f10 f11 f12 ctrl+shift+esc win+r ctrl+a ctrl+alt+a";
     let mut wrong = Vec::new();
-    for name in names {
+    for name in names.split_whitespace() {
         let codes = input::parse_chord(name)?;
         let wanted = codes.clone();
-        let seen = events(&guest, async || {
+        let seen = events(guest, async || {
             on(&guest.backend, move |b| b.keys(&codes, 60)).await?;
             tokio::time::sleep(Duration::from_millis(120)).await;
             Ok(())
@@ -137,10 +108,13 @@ async fn every_named_key_arrives() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs tests/linux-vm"]
 async fn the_pointer_hits_every_pixel() -> Result<()> {
-    let guest = running("bios").await?;
+    check_pointer(&*running("bios").await?).await
+}
+
+pub async fn check_pointer(guest: &Guest) -> Result<()> {
     let screen = on(&guest.backend, |b| b.screenshot()).await?.dimensions();
     let points = [(0, 0), (1, 1), (2, 3), (299, 301), (640, 400), (screen.0 as i32 - 1, screen.1 as i32 - 1)];
-    let seen = events(&guest, async || {
+    let seen = events(guest, async || {
         for (x, y) in points {
             let to = Pointer::Move { x: input::absolute(x, screen.0), y: input::absolute(y, screen.1) };
             on(&guest.backend, move |b| b.pointer(&[to])).await?;
@@ -149,10 +123,14 @@ async fn the_pointer_hits_every_pixel() -> Result<()> {
         Ok(())
     })
     .await?;
-    // How libinput and Windows turn the 0..=32767 of the tablet into pixels.
-    let pixel = |value: i32, size: u32| (i64::from(value) * i64::from(size) / 32768) as i32;
+    // How libinput and Windows turn the 0..=32767 of the tablet into pixels. A plain QEMU also
+    // has the mouse of VMware, which counts to 65535.
+    let pixel = |e: &Event, size: u32| {
+        let steps = if e.device.contains("VMMouse") { 65536 } else { 32768 };
+        (i64::from(e.value) * i64::from(size) / steps) as i32
+    };
     let axis = |code: u16, size| -> Vec<i32> {
-        seen.iter().filter(|e| e.kind == EV_ABS && e.code == code).map(|e| pixel(e.value, size)).collect()
+        seen.iter().filter(|e| e.kind == EV_ABS && e.code == code).map(|e| pixel(e, size)).collect()
     };
     let mut xs: Vec<i32> = points.iter().map(|p| p.0).collect();
     let mut ys: Vec<i32> = points.iter().map(|p| p.1).collect();
@@ -163,16 +141,18 @@ async fn the_pointer_hits_every_pixel() -> Result<()> {
         }
         assert_eq!(*wanted, seen);
     }
-    assert!(seen.iter().filter(|e| e.kind == EV_ABS).all(|e| e.device.contains("Tablet")));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs tests/linux-vm"]
 async fn buttons_and_wheel_arrive() -> Result<()> {
-    let guest = running("bios").await?;
+    check_buttons(&*running("bios").await?).await
+}
+
+pub async fn check_buttons(guest: &Guest) -> Result<()> {
     let press = |button| [Pointer::Button { button, down: true }, Pointer::Button { button, down: false }];
-    let seen = events(&guest, async || {
+    let seen = events(guest, async || {
         for button in [Button::Left, Button::Middle, Button::Right, Button::WheelUp, Button::WheelDown] {
             for event in press(button) {
                 on(&guest.backend, move |b| b.pointer(&[event])).await?;

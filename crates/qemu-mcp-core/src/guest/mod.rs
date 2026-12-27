@@ -97,6 +97,15 @@ pub struct LocalJob {
     pub error: Option<String>,
 }
 
+/// Which bytes of a file.
+#[derive(Clone, Copy)]
+enum Part {
+    All,
+    First(u64),
+    /// Or a few more, if the file grows meanwhile.
+    Last(u64),
+}
+
 pub struct JobState {
     pub running: bool,
     pub code: Option<i32>,
@@ -360,12 +369,42 @@ impl Guest {
         }
     }
 
+    /// The whole file, or its first `max` bytes.
     pub async fn read_file(
         &self,
         path: &str,
         max: Option<u64>,
-        mut each: impl FnMut(&[u8]) -> Result<()>,
+        each: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<FileDone> {
+        self.read_part(path, max.map_or(Part::All, Part::First), each).await
+    }
+
+    /// The last `max` bytes of a file, or all of it.
+    pub async fn read_end(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        // Two at a time, because in UTF-16 a character has at least so many.
+        let surplus = |have: usize| have.saturating_sub(max).next_multiple_of(2).min(have);
+        let mut end = Vec::new();
+        self.read_part(path, Part::Last(max as u64), |part| {
+            end.extend_from_slice(part);
+            if end.len() > 2 * max {
+                end.drain(..surplus(end.len()));
+            }
+            Ok(())
+        })
+        .await?;
+        end.drain(..surplus(end.len()));
+        Ok(end)
+    }
+
+    /// The size as the folder has it. In Windows that is an old one while a program writes.
+    async fn size(&self, path: &str) -> Result<u64> {
+        let at = path.rfind(['/', '\\']).map_or(0, |at| at + 1);
+        let (folder, name) = path.split_at(at);
+        let found = self.list(if folder.is_empty() { "." } else { folder }, Some(name), false, 1).await?;
+        Ok(found.first().with_context(|| format!("the guest has no {path}"))?.size)
+    }
+
+    async fn read_part(&self, path: &str, part: Part, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<FileDone> {
         let mut hash = Sha256::new();
         let mut size = 0u64;
         let mut take = |bytes: &[u8]| {
@@ -375,7 +414,12 @@ impl Guest {
         };
         match self.config.channel() {
             Channel::Helper => {
-                let op = Op::FileRead { path: path.into(), offset: 0, max };
+                let (offset, max) = match part {
+                    Part::All => (0, None),
+                    Part::First(max) => (0, Some(max)),
+                    Part::Last(max) => (self.size(path).await?.saturating_sub(max) & !1, None),
+                };
+                let op = Op::FileRead { path: path.into(), offset, max };
                 let mut exchange = self.helper().await?.open(op).await?;
                 let sent: FileDone = loop {
                     match exchange.next().await? {
@@ -391,13 +435,17 @@ impl Guest {
                 Ok(FileDone { size, sha256 })
             }
             Channel::Agent => {
-                self.agent().read(path, max, take).await?;
+                self.agent().read(path, part, take).await?;
                 Ok(FileDone { size, sha256: hex(&hash.finalize()) })
             }
             Channel::Ssh => {
                 let mut command = self.ssh().command().await?;
-                let limit = max.map(|m| format!("head -c {m} --")).unwrap_or_else(|| "cat --".into());
-                let mut child = command.arg(format!("{limit} {}", ssh::quote(path))).spawn()?;
+                let program = match part {
+                    Part::All => "cat".to_owned(),
+                    Part::First(max) => format!("head -c {max}"),
+                    Part::Last(max) => format!("tail -c {max}"),
+                };
+                let mut child = command.arg(format!("{program} -- {}", ssh::quote(path))).spawn()?;
                 let mut out = child.stdout.take().context("no output")?;
                 let mut buffer = vec![0; 256 * 1024];
                 loop {

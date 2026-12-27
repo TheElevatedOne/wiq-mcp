@@ -94,6 +94,7 @@ remove() {
 }
 
 write_config() {
+    local ssh="channel = \"ssh\", user = \"root\", key = \"$short/key\", host = \"127.0.0.1\""
     cat > "$state/config.toml" <<END
 [defaults]
 min_free_ram_gb = 0.5
@@ -111,18 +112,17 @@ uri = "qemu:///session"
 domain = "qemu-mcp-test-uefi"
 confirm = { actions = [] }
 
-[vm.agent]
-uri = "qemu:///session"
-domain = "qemu-mcp-test-bios"
+# A QEMU that the test starts itself.
+[vm.plain]
+backend = "qmp"
+socket = "$short/plain.qmp"
 os = "linux"
-confirm = { actions = [] }
-
-[vm.ssh]
-uri = "qemu:///session"
-domain = "qemu-mcp-test-bios"
-os = "linux"
-guest = { channel = "ssh", user = "root", key = "$short/key", host = "127.0.0.1", port = 20022 }
+guest = { $ssh, port = 20024 }
 END
+    # Other ways into the first VM. One config names a VM only once.
+    printf '[vm.%s]\nuri = "qemu:///session"\ndomain = "qemu-mcp-test-bios"\nos = "linux"\n' agent > "$state/agent.toml"
+    printf '[vm.%s]\nuri = "qemu:///session"\ndomain = "qemu-mcp-test-bios"\nos = "linux"\nguest = { %s, port = 20022 }\n' \
+        ssh "$ssh" > "$state/ssh.toml"
 }
 
 case ${1:-} in
@@ -131,7 +131,10 @@ case ${1:-} in
         write_config
         for name in "${VMS[@]}"; do define "$name"; done
         ;;
-    reset) for name in "${VMS[@]}"; do define "$name"; done ;;
+    reset)
+        write_config
+        for name in "${VMS[@]}"; do define "$name"; done
+        ;;
     test)
         in_test_env cargo test --locked --manifest-path "$root/Cargo.toml" -p qemu-mcp-core --test linux_vm -- \
             --ignored --test-threads=1 --nocapture "${@:2}"
