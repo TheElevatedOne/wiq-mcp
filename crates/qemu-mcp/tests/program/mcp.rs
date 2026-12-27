@@ -213,7 +213,8 @@ async fn a_session_starts_uses_and_saves_the_vm() {
     // Started by somebody else, so nothing here saves it, and turning it off needs a yes.
     let start = server.call("vm_start", json!({ "purpose": "a test" })).await;
     assert!(start.text.contains("somebody else started it"), "{}", start.text);
-    for answer in [json!({ "action": "accept", "content": { "agree": false } }), json!({ "action": "decline" })] {
+    let no = json!({ "action": "accept", "content": { "agree": false } });
+    for answer in [no.clone(), json!({ "action": "decline" }), json!({ "action": "cancel" })] {
         server.answers.push_back(answer);
         let refused = server.call("vm_power", json!({ "action": "power_off" })).await;
         assert!(refused.failed && refused.text.contains("the user has not agreed"), "{}", refused.text);
@@ -235,9 +236,68 @@ async fn a_session_starts_uses_and_saves_the_vm() {
     assert_eq!(world.trace(), ["before a", "after a", "saved a"]);
     let start = server.call("vm_start", json!({})).await;
     assert!(start.text.contains("test continues from its saved state"), "{}", start.text);
+
+    // Only the user can throw a saved state away.
+    assert!(!server.call("vm_save", json!({})).await.failed);
+    for (answer, state) in [(no, "with a saved state"), (yes(), "without a saved state")] {
+        server.answers.push_back(answer);
+        server.call("vm_power", json!({ "action": "discard_saved_state" })).await;
+        let status = server.call("vm_status", json!({})).await;
+        assert!(status.text.contains(&format!("test: off, {state}")), "{}", status.text);
+    }
+    assert!(server.questions.last().unwrap().contains("Delete the saved state of the virtual machine test?"));
     let log = std::fs::read_dir(world.dir.join("home/state/qemu-mcp/runs/test")).unwrap().count();
     assert!(log >= 2, "{log} logs");
     assert_eq!(server.close().await, 0);
+}
+
+#[tokio::test]
+async fn starts_that_are_refused() {
+    // A new config means a new connection, and the test driver forgets everything with the
+    // last one. So a second section keeps one open.
+    let configure = |config: String| {
+        let keeper = "[vm.keeper]\nuri = \"test:///default\"\ndomain = \"none\"\nos = \"other\"";
+        format!("default_vm = \"test\"\n{keeper}\n{config}")
+    };
+    let world = World::new(&configure(CONFIG.into()));
+    let mut server = world.server("a").await;
+    turn_off(&mut server).await;
+    assert!(server.call("vm_status", json!({})).await.text.contains("no VM \"none\""));
+    for (config, words) in [
+        (
+            CONFIG.replace("min_free_ram_gb = 0", "min_free_ram_gb = 100000"),
+            "not enough RAM: test needs 8.0 GB, 97.7 TB",
+        ),
+        (
+            format!("{CONFIG}lifecycle = {{ no_saved_state = \"refuse\" }}"),
+            "test has no saved state, and the config refuses",
+        ),
+        (
+            with_hooks("printf 'RAM BUSY\\\\n1. Do this.\\\\n'; exit 3"),
+            "test was not started: RAM BUSY\n1. Do this.\nNext",
+        ),
+    ] {
+        world.configure(&configure(config));
+        let refused = server.call("vm_start", json!({})).await;
+        assert!(refused.failed && refused.text.contains(words), "{}", refused.text);
+        let status = server.call("vm_status", json!({})).await;
+        assert!(status.text.contains("test: off") && status.text.contains("free"), "{}", status.text);
+    }
+    assert!(world.trace().is_empty(), "{:?}", world.trace());
+    world.configure(&configure(CONFIG.into()));
+    let start = server.call("vm_start", json!({})).await;
+    assert!(start.text.contains("so it was booted"), "{}", start.text);
+}
+
+#[tokio::test]
+async fn of_two_sessions_that_start_at_once_one_gets_the_vm() {
+    let world = World::new(CONFIG);
+    let (mut a, mut b) = (world.server("a").await, world.server("b").await);
+    let (one, two) = tokio::join!(a.call("vm_start", json!({})), b.call("vm_start", json!({})));
+    assert!(one.failed != two.failed, "{}\n{}", one.text, two.text);
+    let refused = if one.failed { &one } else { &two };
+    let holder = if one.failed { "b" } else { "a" };
+    assert!(refused.text.contains(&format!("in use by session {holder} in ")), "{}", refused.text);
 }
 
 #[tokio::test]
