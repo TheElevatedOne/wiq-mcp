@@ -132,6 +132,12 @@ pub trait Backend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Deletes a saved state from before the present run and says whether there was one. A VM
+    /// that runs normally has none.
+    fn drop_outdated_state(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the present run began with a boot. libvirt boots by itself if a saved state is
     /// incomplete.
     fn has_booted(&self) -> Result<bool> {
@@ -160,12 +166,12 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    /// Whether somebody watches the VM in a SPICE viewer.
+    /// Whether somebody watches the VM in a viewer.
     fn has_viewer(&self) -> bool {
-        self.monitor("query-spice", Value::Null)
-            .ok()
-            .and_then(|v| v.get("channels")?.as_array().map(|c| !c.is_empty()))
-            .unwrap_or(false)
+        [("query-spice", "channels"), ("query-vnc", "clients")].into_iter().any(|(command, connected)| {
+            let answer = self.monitor(command, Value::Null).unwrap_or_default();
+            answer[connected].as_array().is_some_and(|list| !list.is_empty())
+        })
     }
 }
 

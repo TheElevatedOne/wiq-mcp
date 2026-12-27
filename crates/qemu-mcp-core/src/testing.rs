@@ -222,6 +222,13 @@ impl Backend for Fake {
         Ok(self.state().usb.clone())
     }
 
+    fn drop_outdated_state(&self) -> Result<bool> {
+        let mut state = self.state();
+        let outdated = state.on && !state.paused && state.saved;
+        state.saved &= !outdated;
+        Ok(outdated)
+    }
+
     fn has_viewer(&self) -> bool {
         self.state().viewer
     }

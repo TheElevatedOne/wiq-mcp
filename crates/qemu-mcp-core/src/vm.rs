@@ -635,6 +635,7 @@ impl Vm {
             lines.push(self.after_failed_start(saved, e).await?);
         }
         drop(room);
+        self.drop_outdated_state().await;
         if let Err(e) = self.is_our_run().await {
             eprintln!("{}: the number of this run is not known yet: {e:#}", self.name);
         }
@@ -893,12 +894,23 @@ impl Vm {
             Err(e) => {
                 let still_runs = !matches!(on(&self.backend, |b| b.power()).await, Ok(Power::Off { .. }));
                 if still_runs {
+                    self.drop_outdated_state().await;
                     self.state().save_failed = Some((Instant::now(), format!("{e:#}")));
                 } else {
                     self.finish(format!("{} ended while it was being saved: {e:#}", self.name)).await;
                 }
                 Err(self.save_error(e, still_runs, &lines))
             }
+        }
+    }
+
+    /// A VM that runs has changed its disk since the moment for which a saved state was written.
+    /// If the hypervisor was interrupted and has left one, using it later would destroy the disk.
+    async fn drop_outdated_state(&self) {
+        match on(&self.backend, |b| b.drop_outdated_state()).await {
+            Ok(false) => {}
+            Ok(true) => eprintln!("{}: deleted a saved state from before the present run", self.name),
+            Err(e) => eprintln!("{}: cannot tell whether there is an outdated saved state: {e:#}", self.name),
         }
     }
 
@@ -1295,7 +1307,8 @@ impl Vm {
         if state.save_failed.as_ref().is_some_and(|(at, _)| at.elapsed() < RETRY) {
             return None;
         }
-        if state.gone_since.is_some_and(|t| t.elapsed() > GRACE) {
+        // The user may have watched or a call have gone on after the end of the session.
+        if state.gone_since.is_some_and(|t| t.elapsed() > GRACE) && state.last_used.elapsed() > GRACE {
             return Some("its session has ended".into());
         }
         let defaults = &self.global.defaults;
@@ -1351,6 +1364,13 @@ mod tests {
 
     fn ago(minutes: u64) -> Instant {
         Instant::now().checked_sub(Duration::from_secs(minutes * 60)).unwrap()
+    }
+
+    /// The session has ended, and nothing has happened since.
+    fn gone(vm: &Vm, minutes: u64) {
+        let mut state = vm.state();
+        state.gone_since = Some(ago(minutes));
+        state.last_used = ago(minutes);
     }
 
     /// A hook that writes a line into a file, and what has been written.
@@ -1501,9 +1521,15 @@ mod tests {
         vm.tick(GONE).await;
         vm.tick(THERE).await;
         assert!(fake.state().on && vm.state().gone_since.is_none());
-        // It does not come back.
-        vm.state().gone_since = Instant::now().checked_sub(Duration::from_secs(61));
+        // It does not come back, but the user is watching, and has a minute after that too.
         plug_in(&vm, &fake);
+        gone(&vm, 2);
+        fake.state().viewer = true;
+        vm.tick(GONE).await;
+        fake.state().viewer = false;
+        vm.tick(GONE).await;
+        assert!(fake.state().on);
+        vm.state().last_used = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         vm.tick(GONE).await;
         assert!(fake.state().saved && !vm.in_use());
         assert_eq!(fake.calls(), ["start", "usb_attach", "usb_detach", "save"]);
@@ -1667,7 +1693,7 @@ mod tests {
         assert!(vm.state().holder.is_none(), "it is free again");
         let lines = vm.start(&session("b", true), "", &quiet()).await.unwrap().join(" ");
         assert!(lines.contains("somebody else started it"), "{lines}");
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         vm.start(&session("c", true), "", &quiet()).await.unwrap();
         let lines = vm.save(&session("c", true), &quiet()).await.unwrap().join(" ");
@@ -1692,13 +1718,29 @@ mod tests {
         vm.check_holder(&session("a", true)).unwrap();
 
         // Not every few seconds: each attempt writes gigabytes.
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         assert_eq!(fake.calls().iter().filter(|c| *c == "save").count(), 1);
         vm.state().save_failed.as_mut().unwrap().0 = ago(6);
         fake.repair("save");
         vm.tick(GONE).await;
         assert!(fake.state().saved && !vm.in_use());
+    }
+
+    #[tokio::test]
+    async fn a_state_that_a_failed_save_has_left_is_never_used() {
+        let fake = Fake::saved();
+        let vm = started("left-over", &fake, "").await;
+        fake.delay("save", Duration::from_millis(200));
+        fake.fail("save", "the connection is broken");
+        let (s, progress) = (session("a", true), quiet());
+        let (result, ()) = tokio::join!(vm.save(&s, &progress), async {
+            until(|| asked(&fake, "save")).await;
+            // The file is complete, but the VM goes on.
+            fake.state().saved = true;
+        });
+        assert!(result.unwrap_err().to_string().contains("still runs"));
+        assert!(fake.state().on && !fake.state().saved);
     }
 
     #[tokio::test]
@@ -1948,7 +1990,7 @@ mod tests {
         let vm = started("later-run", &fake, "").await;
         fake.vanish();
         fake.start_by_somebody();
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         assert!(fake.state().on && !vm.in_use());
         assert_eq!(fake.calls(), ["start"]);
@@ -1986,7 +2028,7 @@ mod tests {
         next.check_holder(&session("a", true)).unwrap();
         next.tick(GONE).await;
         assert!(fake.state().on, "the session has its 60 seconds");
-        next.state().gone_since = Some(ago(2));
+        gone(&next, 2);
         next.tick(GONE).await;
         assert!(fake.state().saved && fake.state().usb.is_empty());
         assert_eq!(trace.lines(), ["done a"]);
@@ -2027,7 +2069,7 @@ mod tests {
         until(|| fake.state().on).await;
         next.tick(GONE).await;
         assert_eq!(next.state().ours.as_deref(), Some("1"));
-        next.state().gone_since = Some(ago(2));
+        gone(&next, 2);
         next.tick(GONE).await;
         assert!(fake.state().saved);
     }
@@ -2064,7 +2106,7 @@ mod tests {
     async fn a_vm_that_keeps_running_after_use() {
         let fake = Fake::saved();
         let vm = started("leave", &fake, "[vm.leave.lifecycle]\nstop = 'leave-running'").await;
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         vm.tick(GONE).await;
         assert!(fake.state().on && !vm.in_use());
