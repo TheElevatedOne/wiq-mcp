@@ -42,6 +42,7 @@ pub async fn run(cx: &Context, vm: &Arc<Vm>) -> Result<Reply> {
             "build it with `make guest`, or set defaults.guest_helper",
         )
     })?;
+    let was_in_use = vm.state().ours.is_some();
     let mut lines = vm.start(&cx.session, "setting the guest up", &cx.progress).await?;
 
     for port in add_channels(vm).await? {
@@ -85,7 +86,11 @@ pub async fn run(cx: &Context, vm: &Arc<Vm>) -> Result<Reply> {
         Ok(path) => lines.push(format!("Inventory: {}", path.display())),
         Err(e) => lines.push(format!("No inventory: {e:#}")),
     }
-    lines.extend(vm.save(&cx.progress).await?);
+    if was_in_use {
+        lines.push(format!("{} keeps running, because it was in use before.", vm.name));
+    } else {
+        lines.extend(vm.save(&cx.progress).await?);
+    }
     Ok(Reply::text(lines.join("\n")))
 }
 

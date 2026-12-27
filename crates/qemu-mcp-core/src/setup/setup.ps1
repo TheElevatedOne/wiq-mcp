@@ -59,7 +59,7 @@ $action = New-ScheduledTaskAction -Execute "$dir\qemu-mcp-guest.exe"
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 `
-    -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+    -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Priority 4
 Register-ScheduledTask -TaskName 'qemu-mcp helper' -Action $action -Trigger $trigger -Principal $principal `
     -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName 'qemu-mcp helper'
