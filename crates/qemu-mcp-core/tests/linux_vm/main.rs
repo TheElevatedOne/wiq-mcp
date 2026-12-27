@@ -2,6 +2,7 @@
 //! that this needs, `tests/linux-vm/vm.sh test` runs it.
 
 mod channel;
+mod checkpoint;
 mod input;
 mod power;
 mod screen;
