@@ -6,15 +6,15 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use qemu_mcp_proto::{Acted, Fault, Node, Rect, Tree, UiAct};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIRangeValuePattern, UIScrollItemPattern,
-    UISelectionItemPattern, UITogglePattern, UIValuePattern,
+    UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
-use uiautomation::types::{ControlType, Handle, UIProperty};
+use uiautomation::types::{ControlType, Handle, TextAttribute, UIProperty};
 use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement, UITreeWalker, core::UICacheRequest};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
@@ -66,8 +66,7 @@ const PROPERTIES: [UIProperty; 23] = [
     UIProperty::ExpandCollapseExpandCollapseState,
 ];
 
-type Work = Box<dyn FnOnce(&mut Worker) -> Answer + Send>;
-type Queue = Sender<(Work, Sender<Answer>)>;
+type Work = Box<dyn FnOnce(Result<&mut Worker, Fault>) + Send>;
 
 struct Worker {
     automation: UIAutomation,
@@ -75,6 +74,8 @@ struct Worker {
     request: UICacheRequest,
     /// The controls behind the references, with the windows to which they belong.
     known: BTreeMap<u32, (UIElement, i64)>,
+    /// The control into which something is typed.
+    field: Option<UIElement>,
 }
 
 impl Worker {
@@ -93,7 +94,7 @@ impl Worker {
         for property in PROPERTIES {
             request.add_property(property)?;
         }
-        Ok(Self { automation, walker, request, known: BTreeMap::new() })
+        Ok(Self { automation, walker, request, known: BTreeMap::new(), field: None })
     }
 
     fn remember(&mut self, element: UIElement, window: i64) -> String {
@@ -108,18 +109,24 @@ impl Worker {
     }
 }
 
-static WORKER: Mutex<Option<Queue>> = Mutex::new(None);
+static WORKER: Mutex<Option<Sender<Work>>> = Mutex::new(None);
 
-fn on_worker(work: impl FnOnce(&mut Worker) -> Answer + Send + 'static) -> Answer {
+/// Hands work over to the thread that has the elements. The answer comes through the channel.
+fn hand_over<T: Send + 'static>(
+    work: impl FnOnce(&mut Worker) -> Result<T, Fault> + Send + 'static,
+) -> Receiver<Result<T, Fault>> {
     let (reply, answer) = channel();
+    let work: Work = Box::new(move |worker| drop(reply.send(worker.and_then(work))));
     let mut slot = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     let sender = slot.get_or_insert_with(start_worker).clone();
-    if let Err(lost) = sender.send((Box::new(work), reply)) {
-        let sender = slot.insert(start_worker());
-        let _ = sender.send(lost.0);
+    if let Err(lost) = sender.send(work) {
+        let _ = slot.insert(start_worker()).send(lost.0);
     }
-    drop(slot);
-    match answer.recv_timeout(PATIENCE) {
+    answer
+}
+
+fn on_worker(work: impl FnOnce(&mut Worker) -> Answer + Send + 'static) -> Answer {
+    match hand_over(work).recv_timeout(PATIENCE) {
         Ok(answer) => answer,
         Err(RecvTimeoutError::Timeout) => {
             *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -129,18 +136,16 @@ fn on_worker(work: impl FnOnce(&mut Worker) -> Answer + Send + 'static) -> Answe
     }
 }
 
-fn start_worker() -> Queue {
-    let (sender, queue) = channel::<(Work, Sender<Answer>)>();
+fn start_worker() -> Sender<Work> {
+    let (sender, queue) = channel::<Work>();
     std::thread::spawn(move || {
         let mut worker = Worker::new();
-        while let Ok((work, reply)) = queue.recv() {
+        while let Ok(work) = queue.recv() {
             if worker.is_err() {
                 worker = Worker::new();
             }
-            let _ = reply.send(match &mut worker {
-                Ok(worker) => work(worker),
-                Err(e) => Err(fault(format!("UI Automation is not available: {e}"))),
-            });
+            let why = |e: &mut uiautomation::Error| fault(format!("UI Automation is not available: {e}"));
+            work(worker.as_mut().map_err(why));
         }
     });
     sender
@@ -246,64 +251,89 @@ fn short(text: String) -> String {
     if text.chars().count() <= 120 { text } else { text.chars().take(120).chain(['…']).collect() }
 }
 
-/// From what came along with the element. Nothing if the element is already gone.
-fn describe(element: &UIElement) -> Option<Node> {
-    let rect = element.get_cached_bounding_rectangle().ok()?;
-    let property = |which: UIProperty| -> Option<Variant> {
-        let raw: &IUIAutomationElement = element.as_ref();
+/// What came along with an element.
+struct Cached<'a>(&'a UIElement);
+
+impl Cached<'_> {
+    fn property(&self, which: UIProperty) -> Option<Variant> {
+        let raw: &IUIAutomationElement = self.0.as_ref();
         // SAFETY: no pointers are passed.
         unsafe { raw.GetCachedPropertyValueEx(which.into(), false) }.ok().map(Variant::from)
-    };
-    let flag = |which| property(which).and_then(|v| TryInto::<bool>::try_into(v).ok());
-    let is = |which| flag(which) == Some(true);
-    let is_not = |which| flag(which) == Some(false);
-    let number = |which| property(which).and_then(|v| TryInto::<i32>::try_into(v).ok()).unwrap_or(-1);
-    let real = |which| property(which).and_then(|v| TryInto::<f64>::try_into(v).ok()).unwrap_or(0.0);
-    let text = |which| property(which).and_then(|v| v.get_string().ok()).unwrap_or_default();
+    }
 
-    let kind = ControlType::try_from(number(UIProperty::ControlType));
+    fn flag(&self, which: UIProperty) -> Option<bool> {
+        self.property(which)?.try_into().ok()
+    }
+
+    fn is(&self, which: UIProperty) -> bool {
+        self.flag(which) == Some(true)
+    }
+
+    fn is_not(&self, which: UIProperty) -> bool {
+        self.flag(which) == Some(false)
+    }
+
+    fn number(&self, which: UIProperty) -> i32 {
+        self.property(which).and_then(|v| v.try_into().ok()).unwrap_or(-1)
+    }
+
+    fn real(&self, which: UIProperty) -> f64 {
+        self.property(which).and_then(|v| v.try_into().ok()).unwrap_or(0.0)
+    }
+
+    fn text(&self, which: UIProperty) -> String {
+        self.property(which).and_then(|v| v.get_string().ok()).unwrap_or_default()
+    }
+}
+
+/// Nothing if the element is already gone.
+fn describe(element: &UIElement) -> Option<Node> {
+    let rect = element.get_cached_bounding_rectangle().ok()?;
+    let now = Cached(element);
+    let kind = ControlType::try_from(now.number(UIProperty::ControlType));
     let kind = kind.map_or_else(|_| "Control".into(), |k| format!("{k:?}"));
     let mut state = Vec::new();
     let mut can = Vec::new();
     let mut shown = None;
-    if is(UIProperty::IsValuePatternAvailable) {
-        shown = if is(UIProperty::IsPassword) {
+    if now.is(UIProperty::IsValuePatternAvailable) {
+        shown = if now.is(UIProperty::IsPassword) {
             Some("•••".into())
         } else {
-            Some(text(UIProperty::ValueValue)).filter(|v| !v.is_empty()).map(short)
+            Some(now.text(UIProperty::ValueValue)).filter(|v| !v.is_empty()).map(short)
         };
-        if is_not(UIProperty::ValueIsReadOnly) {
+        if now.is_not(UIProperty::ValueIsReadOnly) {
             can.push("set_value".to_owned());
         }
-    } else if is(UIProperty::IsRangeValuePatternAvailable) {
-        let [now, min, max] =
-            [UIProperty::RangeValueValue, UIProperty::RangeValueMinimum, UIProperty::RangeValueMaximum].map(real);
-        shown = Some(format!("{now} ({min} to {max})"));
-        if is_not(UIProperty::RangeValueIsReadOnly) {
+    } else if now.is(UIProperty::IsRangeValuePatternAvailable) {
+        let [value, min, max] =
+            [UIProperty::RangeValueValue, UIProperty::RangeValueMinimum, UIProperty::RangeValueMaximum]
+                .map(|which| now.real(which));
+        shown = Some(format!("{value} ({min} to {max})"));
+        if now.is_not(UIProperty::RangeValueIsReadOnly) {
             can.push("set_value".into());
         }
     }
-    if is(UIProperty::IsInvokePatternAvailable) {
+    if now.is(UIProperty::IsInvokePatternAvailable) {
         can.push("invoke".into());
     }
-    if is(UIProperty::IsTogglePatternAvailable) {
+    if now.is(UIProperty::IsTogglePatternAvailable) {
         can.push("toggle".into());
-        let now = match number(UIProperty::ToggleToggleState) {
+        let how = match now.number(UIProperty::ToggleToggleState) {
             0 => "off",
             1 => "on",
             _ => "partly on",
         };
-        state.push(now.to_owned());
+        state.push(how.to_owned());
     }
-    if is(UIProperty::IsSelectionItemPatternAvailable) {
+    if now.is(UIProperty::IsSelectionItemPatternAvailable) {
         can.push("select".into());
-        if is(UIProperty::SelectionItemIsSelected) {
+        if now.is(UIProperty::SelectionItemIsSelected) {
             state.push("selected".into());
         }
     }
-    if is(UIProperty::IsExpandCollapsePatternAvailable) {
+    if now.is(UIProperty::IsExpandCollapsePatternAvailable) {
         // 3 is a leaf, which can do neither.
-        match number(UIProperty::ExpandCollapseExpandCollapseState) {
+        match now.number(UIProperty::ExpandCollapseExpandCollapseState) {
             0 => {
                 can.push("expand".into());
                 state.push("collapsed".into());
@@ -315,21 +345,21 @@ fn describe(element: &UIElement) -> Option<Node> {
             _ => {}
         }
     }
-    if is_not(UIProperty::IsEnabled) {
+    if now.is_not(UIProperty::IsEnabled) {
         state.push("disabled".into());
     }
-    if is(UIProperty::HasKeyboardFocus) {
+    if now.is(UIProperty::HasKeyboardFocus) {
         state.push("focused".into());
     }
-    if is(UIProperty::IsOffscreen) {
+    if now.is(UIProperty::IsOffscreen) {
         state.push("offscreen".into());
     }
     Some(Node {
         reference: String::new(),
         level: 0,
         kind,
-        name: short(text(UIProperty::Name)),
-        id: text(UIProperty::AutomationId),
+        name: short(now.text(UIProperty::Name)),
+        id: now.text(UIProperty::AutomationId),
         value: shown,
         state,
         can,
@@ -404,4 +434,70 @@ fn perform(element: &UIElement, act: UiAct, text: Option<&str>) -> Result<(), Fa
         Err(e) if act != UiAct::SetValue && e.code() as u32 == UIA_E_TIMEOUT => Ok(()),
         done => done.map_err(explain),
     }
+}
+
+/// Notes which control has the focus before something is typed. Gives up soon.
+pub fn before_typing() {
+    let noted = hand_over(|worker| {
+        worker.field = worker.automation.get_focused_element().ok();
+        Ok(())
+    });
+    let _ = noted.recv_timeout(Duration::from_millis(250));
+}
+
+/// What the control holds instead of what was typed into it: some programs lose characters.
+/// Nothing if all is well or cannot be told. Gives up soon.
+pub fn after_typing(typed: &str) -> Option<String> {
+    let has_moved_on = typed.contains('\t');
+    let has_sent = typed.ends_with('\n');
+    // Tab goes to the next control, so only the last part is in this one.
+    let wanted = letters(typed.rsplit('\t').next().unwrap_or_default());
+    if wanted.is_empty() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let found = hand_over(move |worker| {
+        loop {
+            let field = worker.automation.get_focused_element_build_cache(&worker.request).map_err(explain)?;
+            let is_the_same = worker
+                .field
+                .as_ref()
+                .is_some_and(|before| worker.automation.compare_elements(before, &field).unwrap_or(false));
+            let Some(text) = editable_text(&field).filter(|_| is_the_same || has_moved_on) else { return Ok(None) };
+            if letters(&text).contains(&wanted) || has_sent && text.trim().is_empty() {
+                return Ok(None);
+            }
+            // The program may not have got round to all of it.
+            if Instant::now() > deadline {
+                let start = text.char_indices().rev().nth(299).map_or(0, |(at, _)| at);
+                return Ok(Some(text[start..].replace("\r\n", "\n").replace('\r', "\n")));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    });
+    found.recv_timeout(Duration::from_millis(750)).ok()?.ok()?
+}
+
+/// Without line ends and spaces, which programs change.
+fn letters(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect()
+}
+
+/// The text of a control that can be written into, if it tells.
+fn editable_text(element: &UIElement) -> Option<String> {
+    let now = Cached(element);
+    let kind = ControlType::try_from(now.number(UIProperty::ControlType)).ok()?;
+    if !matches!(kind, ControlType::Edit | ControlType::Document) || now.is(UIProperty::IsPassword) {
+        return None;
+    }
+    if now.is(UIProperty::IsValuePatternAvailable) {
+        // A web page is a document as well, with its address as the value.
+        return now.is_not(UIProperty::ValueIsReadOnly).then(|| now.text(UIProperty::ValueValue));
+    }
+    let all = element.get_pattern::<UITextPattern>().ok()?.get_document_range().ok()?;
+    let is_read_only = all.get_attribute_value(TextAttribute::IsReadOnly).ok()?;
+    if TryInto::<bool>::try_into(is_read_only).ok()? {
+        return None;
+    }
+    all.get_text(1_000_000).ok()
 }

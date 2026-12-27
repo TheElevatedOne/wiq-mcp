@@ -292,7 +292,7 @@ fn answer(call: &Call, op: Op) -> Answer {
         Op::UiTree { hwnd, depth, filter, max } => ui::tree(hwnd, depth, filter, max),
         Op::UiAct { reference, act, value } => ui::act(reference, act, value),
         Op::Ocr { area } => ocr::read(area),
-        Op::TypeText { text } => input::type_text(call, &text),
+        Op::TypeText { text, paste } => input::type_text(call, &text, paste),
         Op::ClipboardGet => input::clipboard_get(),
         Op::ClipboardSet { text } => input::clipboard_set(&text),
         Op::FileRead { path, offset, max } => files::read(call, &path, offset, max),
