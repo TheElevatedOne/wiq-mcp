@@ -65,6 +65,8 @@ make_base() {
         exit 1
     fi
     mv "$state/base.part" "$state/base.qcow2"
+    # The new system has another host key.
+    rm -f "$state/data/qemu-mcp/known_hosts"
 }
 
 define() {
