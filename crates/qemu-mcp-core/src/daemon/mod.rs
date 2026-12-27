@@ -34,10 +34,11 @@ use crate::vm::{self, Vm};
 
 /// The daemon ends after this long without a VM in use.
 const LINGER: Duration = Duration::from_secs(300);
-/// A start or a save gets this long when the daemon has to end. systemd kills it after 90 s.
+/// A start or a save gets this long when the daemon has to end. systemd kills it after 95 s.
 const LAST_WORK: Duration = Duration::from_secs(85);
-/// And calls that are running get this long after it.
-const LAST_CALLS: Duration = Duration::from_secs(5);
+/// And calls that are running get this long after it. A start ends with a picture of a screen
+/// that stands still, which alone can take 4 s.
+const LAST_CALLS: Duration = Duration::from_secs(10);
 
 pub struct Daemon {
     config: Mutex<Option<(Option<SystemTime>, Arc<Config>)>>,

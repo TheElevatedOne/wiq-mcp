@@ -275,8 +275,9 @@ impl Client {
         Ok(Some(Self { outgoing, pending, next: AtomicU64::new(1), older, says_begun: built > 0 }))
     }
 
+    /// Whether a call can still be made. The calls end a moment before the queue is closed.
     pub fn is_alive(&self) -> bool {
-        !self.outgoing.is_closed()
+        lock(&self.pending).is_some()
     }
 
     /// Waits until the daemon has ended.
@@ -497,6 +498,16 @@ mod tests {
         assert!(!is_newer(("0.1.0", 5), ("0.1.0", 5)));
         assert!(!is_newer(("0.1.0", 9), ("0.2.0", 5)));
         assert!(built() > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn a_connection_is_dead_as_soon_as_its_calls_are() {
+        let (outgoing, _queue) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let client = Client { outgoing, pending, next: AtomicU64::new(1), older: None, says_begun: true };
+        assert!(client.is_alive() && client.call("vm_status", Value::Null).is_ok());
+        lock(&client.pending).take();
+        assert!(!client.is_alive() && client.call("vm_status", Value::Null).is_err_and(|e| e.is::<NotBegun>()));
     }
 
     #[test]
