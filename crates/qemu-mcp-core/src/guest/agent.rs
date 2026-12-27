@@ -9,13 +9,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::{Output, Part};
+use super::{LEFT_OUT, MOST_OUTPUT, Output, Part};
 use crate::backend::{Backend, on};
 
 const READ_AT_ONCE: u64 = 512 * 1024;
 const WRITE_AT_ONCE: usize = 64 * 1024;
-/// Of the output of a command this much is kept.
-const MOST_OUTPUT: u64 = 64 << 20;
 
 #[derive(Clone)]
 pub struct Agent(pub Arc<dyn Backend>);
@@ -57,9 +55,9 @@ impl Agent {
             bytes.extend_from_slice(part);
             Ok(())
         };
-        self.read(file, Part::First(MOST_OUTPUT), keep).await?;
-        if bytes.len() as u64 == MOST_OUTPUT {
-            bytes.extend_from_slice(b"\n[the rest of the output was left out]\n");
+        self.read(file, Part::First(MOST_OUTPUT as u64), keep).await?;
+        if bytes.len() == MOST_OUTPUT {
+            bytes.extend_from_slice(LEFT_OUT);
         }
         Ok(Output { code: ended.code, bytes })
     }

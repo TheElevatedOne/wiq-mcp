@@ -97,6 +97,21 @@ pub struct LocalJob {
     pub error: Option<String>,
 }
 
+impl LocalJob {
+    /// The program goes on although its output is no longer kept.
+    fn keep(&mut self, part: &[u8]) {
+        let room = MOST_OUTPUT.saturating_sub(self.output.len());
+        self.output.extend_from_slice(&part[..part.len().min(room)]);
+        if room > 0 && part.len() >= room {
+            self.output.extend_from_slice(LEFT_OUT);
+        }
+    }
+}
+
+/// A program in a loop can print gigabytes.
+const MOST_OUTPUT: usize = 64 << 20;
+const LEFT_OUT: &[u8] = b"\n[the rest of the output was left out]\n";
+
 /// Which bytes of a file.
 #[derive(Clone, Copy)]
 enum Part {
@@ -301,7 +316,7 @@ impl Guest {
         }
     }
 
-    /// Output from `offset` on.
+    /// Output from `offset` on, but only so much at once that it fits into memory.
     pub async fn job_output(&self, remote: &Remote, offset: u64) -> Result<Vec<u8>> {
         match remote {
             Remote::Helper(job) => {
@@ -312,6 +327,9 @@ impl Guest {
                         Event::Bytes(bytes) => output.extend(bytes),
                         Event::End => {}
                         Event::Done(_) => return Ok(output),
+                    }
+                    if output.len() >= MOST_OUTPUT {
+                        return Ok(output);
                     }
                 }
             }
@@ -595,7 +613,7 @@ fn stream(mut command: tokio::process::Command) -> Remote {
                     n = out.read(&mut a), if out_open => { let n = n?; out_open = n > 0; &a[..n] }
                     n = err.read(&mut b), if err_open => { let n = n?; err_open = n > 0; &b[..n] }
                 };
-                tx.send_modify(|job| job.output.extend_from_slice(part));
+                tx.send_modify(|job| job.keep(part));
             }
             Ok::<i32, anyhow::Error>(child.wait().await?.code().unwrap_or(-1))
         };

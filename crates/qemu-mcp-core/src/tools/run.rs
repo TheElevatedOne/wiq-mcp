@@ -100,9 +100,11 @@ async fn follow(cx: &Context, vm: &Arc<Vm>, number: u32, remote: &Remote, limit:
     };
     let offset = vm.state().jobs.get(&number).map_or(0, |j| j.seen);
     let bytes = vm.guest.job_output(remote, offset).await?;
+    let seen = offset + bytes.len() as u64;
+    let left = state.output_bytes.saturating_sub(seen);
     if let Some(job) = vm.state().jobs.get_mut(&number) {
-        job.seen = offset + bytes.len() as u64;
-        job.finished = !state.running;
+        job.seen = seen;
+        job.finished = !state.running && left == 0;
     }
     let output = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
     let head = match state.code {
@@ -119,6 +121,11 @@ async fn follow(cx: &Context, vm: &Arc<Vm>, number: u32, remote: &Remote, limit:
         reply = reply.and_text(if offset > 0 { "No new output." } else { "No output." });
     } else {
         reply = reply.and_text(from_guest("output", &output));
+    }
+    if left > 0 {
+        let rest = human_size(left);
+        reply =
+            reply.and_text(format!("Another {rest} of output wait. job with number={number} returns the next part."));
     }
     reply.failed = !state.running && state.code != Some(0);
     Ok(reply)

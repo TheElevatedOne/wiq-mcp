@@ -39,6 +39,14 @@ async fn jobs_outlive_the_connection() -> Result<()> {
     assert_eq!((output.code, output.bytes.len()), (0, 20_000_000));
     println!("a job with 20 MB of output took {:?}", begin.elapsed());
 
+    // A program that prints for ever must not fill the memory of the host.
+    let job = guest.start(script("head -c 100000000 /dev/zero")).await?;
+    assert_eq!(guest.job_state(&job, minute).await?.output_bytes, 100_000_000);
+    let part = guest.job_output(&job, 0).await?.len();
+    let rest = guest.job_output(&job, part as u64).await?.len();
+    println!("100 MB of output come in two parts, of {part} and {rest} bytes");
+    assert!(part < 70_000_000 && part + rest == 100_000_000);
+
     let job = guest.start(script("echo first; sleep 2; echo second")).await?;
     let state = guest.job_state(&job, Duration::from_millis(500)).await?;
     assert!(state.running && state.code.is_none());

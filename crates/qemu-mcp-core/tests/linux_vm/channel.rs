@@ -120,6 +120,34 @@ async fn a_helper_that_does_not_read_holds_the_sender_back() -> Result<()> {
     Ok(())
 }
 
+/// Memory of this process in MB.
+fn memory() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap_or_default();
+    line.trim().trim_end_matches(" kB").parse::<u64>().unwrap_or(0) / 1024
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs tests/linux-vm"]
+async fn a_slow_disk_of_the_host_holds_the_guest_back() -> Result<()> {
+    let guest = running("bios").await?;
+    let before = memory();
+    let mut size = 0;
+    let begin = Instant::now();
+    let slowly = |part: &[u8]| {
+        size += part.len() as u64;
+        std::thread::sleep(Duration::from_millis(5));
+        anyhow::ensure!(begin.elapsed() < Duration::from_secs(4), "enough");
+        Ok(())
+    };
+    assert!(guest.read_file("/dev/zero", None, slowly).await.is_err());
+    let grown = memory().saturating_sub(before);
+    println!("took {} MB in 4 s, and the memory grew by {grown} MB", size / MB);
+    assert!(grown < 150);
+    guest.info().await?;
+    Ok(())
+}
+
 fn threads() -> usize {
     std::fs::read_dir("/proc/self/task").map_or(0, Iterator::count)
 }

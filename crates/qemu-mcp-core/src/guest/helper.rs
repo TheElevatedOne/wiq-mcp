@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,9 @@ use crate::reply::hinted;
 /// A helper that has not answered a question for this long is given up.
 const SILENCE: Duration = Duration::from_secs(30);
 
+/// So much from the guest may wait in memory for whoever takes it.
+const MOST_BEHIND: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+
 pub struct Helper {
     outgoing: mpsc::Sender<Vec<u8>>,
     line: Arc<Line>,
@@ -26,9 +29,18 @@ pub struct Helper {
     pub version: String,
 }
 
+/// Where the answers to one request go.
+struct Taker {
+    to: mpsc::UnboundedSender<Frame>,
+    /// Bytes that it has not taken yet.
+    behind: Arc<AtomicUsize>,
+    /// The bytes go to a program on this computer, which may never read them.
+    is_tunnel: bool,
+}
+
 /// What the threads of one connection share.
 struct Line {
-    waiting: Mutex<HashMap<u64, mpsc::UnboundedSender<Frame>>>,
+    waiting: Mutex<HashMap<u64, Taker>>,
     /// Why the connection has ended.
     ended: Mutex<Option<&'static str>>,
     /// When something came from the guest for the last time.
@@ -46,15 +58,43 @@ impl Line {
         *self.ended.lock().unwrap()
     }
 
-    fn wait_for(&self, id: u64) -> Result<mpsc::UnboundedReceiver<Frame>> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn wait_for(&self, id: u64, is_tunnel: bool) -> Result<(mpsc::UnboundedReceiver<Frame>, Arc<AtomicUsize>)> {
+        let (to, rx) = mpsc::unbounded_channel();
+        let behind = Arc::new(AtomicUsize::new(0));
         // Under the lock, so that `end` either sees the entry or has already set the reason.
         let mut waiting = self.waiting.lock().unwrap();
         if let Some(why) = self.why_ended() {
             bail!(why);
         }
-        waiting.insert(id, tx);
-        Ok(rx)
+        waiting.insert(id, Taker { to, behind: behind.clone(), is_tunnel });
+        Ok((rx, behind))
+    }
+
+    fn hand_over(&self, id: u64, frame: Frame) {
+        let size = if let Frame::Data { bytes, .. } = &frame { bytes.len() } else { 0 };
+        loop {
+            let mut waiting = self.waiting.lock().unwrap();
+            let Some(taker) = waiting.get(&id) else { return };
+            let behind = taker.behind.load(Ordering::Acquire);
+            if taker.is_tunnel && behind > 4 * MOST_BEHIND {
+                // Waiting for a program that does not read could hold up everything for ever.
+                waiting.remove(&id);
+                return;
+            }
+            if taker.is_tunnel || behind <= MOST_BEHIND {
+                taker.behind.fetch_add(size, Ordering::AcqRel);
+                let is_last = matches!(frame, Frame::Reply { .. } | Frame::Failed { .. });
+                let _ = taker.to.send(frame);
+                if is_last {
+                    waiting.remove(&id);
+                }
+                return;
+            }
+            // The disk of this computer is slower than the guest, so the guest has to wait.
+            drop(waiting);
+            std::thread::sleep(Duration::from_millis(2));
+            *self.heard.lock().unwrap() = Instant::now();
+        }
     }
 
     /// Hands out what comes from the guest until the connection ends. Returns why it did.
@@ -82,14 +122,7 @@ impl Line {
                     Frame::Reply { id, .. } | Frame::Failed { id, .. } | Frame::Data { id, .. } => *id,
                     _ => continue,
                 };
-                let mut waiting = self.waiting.lock().unwrap();
-                let last = matches!(frame, Frame::Reply { .. } | Frame::Failed { .. });
-                if let Some(to) = waiting.get(&id) {
-                    let _ = to.send(frame);
-                }
-                if last {
-                    waiting.remove(&id);
-                }
+                self.hand_over(id, frame);
             }
         }
     }
@@ -190,7 +223,9 @@ impl Helper {
     /// A request with bytes in one or both directions.
     pub async fn open(self: &Arc<Self>, op: Op) -> Result<Exchange> {
         let id = self.new_id();
-        let exchange = Exchange { id, rx: self.line.wait_for(id)?, link: self.clone(), done: false };
+        let is_tunnel = matches!(op, Op::TcpOpen { .. } | Op::PipeOpen { .. });
+        let (rx, behind) = self.line.wait_for(id, is_tunnel)?;
+        let exchange = Exchange { id, rx, behind, link: self.clone(), done: false };
         self.send(&Frame::Request { id, op }).await?;
         Ok(exchange)
     }
@@ -243,6 +278,7 @@ pub enum Event {
 pub struct Exchange {
     id: u64,
     rx: mpsc::UnboundedReceiver<Frame>,
+    behind: Arc<AtomicUsize>,
     link: Arc<Helper>,
     done: bool,
 }
@@ -264,7 +300,10 @@ impl Exchange {
     fn event(&mut self, frame: Option<Frame>) -> Result<Event> {
         match frame {
             Some(Frame::Data { end: true, bytes, .. }) if bytes.is_empty() => Ok(Event::End),
-            Some(Frame::Data { bytes, .. }) => Ok(Event::Bytes(bytes)),
+            Some(Frame::Data { bytes, .. }) => {
+                self.behind.fetch_sub(bytes.len(), Ordering::AcqRel);
+                Ok(Event::Bytes(bytes))
+            }
             Some(Frame::Reply { value, .. }) => {
                 self.done = true;
                 Ok(Event::Done(value))
@@ -276,6 +315,7 @@ impl Exchange {
                     None => anyhow!(fault.message),
                 })
             }
+            None if !self.done && self.link.is_alive() => bail!("too much of what the guest sent was not taken"),
             _ => {
                 self.done = true;
                 Err(self.link.broken())
@@ -380,6 +420,57 @@ mod tests {
             }
         });
         assert_eq!(timeout(Duration::from_secs(10), heard).await.unwrap().unwrap(), id);
+    }
+
+    /// Sends 32 blocks for a request and counts those that it could get rid of.
+    fn flood(mut guest: Guest, id: u64) -> (Arc<AtomicUsize>, std::thread::JoinHandle<Guest>) {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = sent.clone();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..32 {
+                guest.send(&Frame::Data { id, end: false, bytes: vec![7; MOST_BEHIND / 2] });
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            guest.send(&Frame::Reply { id, value: Value::Null });
+            guest
+        });
+        (sent, thread)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_disk_holds_the_guest_back() {
+        let (helper, guest) = connected().await;
+        let mut file = helper.open(Op::FileRead { path: "x".into(), offset: 0, max: None }).await.unwrap();
+        let (sent, guest) = flood(guest, file.id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!((3..8).contains(&sent.load(Ordering::Relaxed)), "{sent:?} blocks");
+        let mut size = 0;
+        while let Event::Bytes(bytes) = file.next().await.unwrap() {
+            size += bytes.len();
+        }
+        assert_eq!(size, 16 * MOST_BEHIND);
+        guest.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tunnel_that_nobody_reads_does_not_hold_up_the_rest() {
+        let (helper, guest) = connected().await;
+        let mut tunnel = helper.open(Op::TcpOpen { port: 80 }).await.unwrap();
+        let (_, guest) = flood(guest, tunnel.id);
+        let mut guest = tokio::task::spawn_blocking(|| guest.join().unwrap()).await.unwrap();
+        let mut other = helper.open(Op::Info).await.unwrap();
+        guest.send(&Frame::Reply { id: other.id, value: Value::Null });
+        assert!(matches!(other.next().await, Ok(Event::Done(_))));
+        let mut size = 0;
+        let error = loop {
+            match tunnel.next().await {
+                Ok(Event::Bytes(bytes)) => size += bytes.len(),
+                Ok(_) => panic!("the end is missing, so this must not look like one"),
+                Err(e) => break e,
+            }
+        };
+        assert!((4 * MOST_BEHIND..6 * MOST_BEHIND).contains(&size), "{size} bytes");
+        assert!(error.to_string().contains("not taken"), "{error:#}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
