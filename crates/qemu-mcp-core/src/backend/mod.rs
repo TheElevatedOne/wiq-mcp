@@ -1,6 +1,7 @@
 //! Control of a virtual machine from the outside. Works without anything in the guest.
 
 mod libvirt;
+mod media;
 mod qmp;
 
 use std::io::{Read, Write};

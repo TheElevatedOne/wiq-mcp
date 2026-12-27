@@ -254,24 +254,8 @@ pub async fn checkpoint(cx: &Context, args: CheckpointArgs) -> Result<Reply> {
                 vm.name
             );
             cx.consent(&vm, Guarded::CheckpointRestore, question).await?;
-            let _ = vm.usb_detach(None).await;
-            vm.guest.disconnect().await;
-            let id = name.clone();
-            on(&vm.backend, move |b| b.libvirt().unwrap().checkpoint_restore(&id)).await?;
-            // The VM may have got a new number, and jobs of the old time are gone.
-            let run_id = on(&vm.backend, |b| b.run_id()).await?;
-            {
-                let mut state = vm.state();
-                state.jobs.clear();
-                state.captures.clear();
-                state.pipes.clear();
-                if state.ours.is_some() {
-                    state.ours = run_id;
-                }
-            }
-            vm.remember();
-            let lines = vm.start(&cx.session, "", &cx.progress).await?;
-            let reply = Reply::text(format!("{} is back at the checkpoint {name}.\n{}", vm.name, lines.join("\n")));
+            let lines = vm.restore(&cx.session, &name, &cx.progress).await?;
+            let reply = Reply::text(lines.join("\n"));
             screen::look(cx, &vm, reply).await
         }
         CheckpointAction::Delete => {
