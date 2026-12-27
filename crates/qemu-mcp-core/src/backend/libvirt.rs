@@ -272,6 +272,8 @@ impl Backend for Libvirt {
         Ok(ChannelIo {
             reader: Box::new(StreamIo(shared.clone())),
             writer: Box::new(StreamIo(shared)),
+            // libvirtd stops reading from a client whose data nobody takes, and then does not
+            // see this either. The next open_channel, or the end of the VM, frees it.
             close: Box::new(move || {
                 // SAFETY: the stream lives as long as `closing`.
                 unsafe { sys::virStreamAbort(closing.stream.0.as_ptr()) };

@@ -91,8 +91,9 @@ pub struct UsbAddress {
 pub struct ChannelIo {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
-    /// Ends a blocked read.
-    pub close: Box<dyn Fn() + Send + Sync>,
+    /// Ends a blocked read or write. May itself take as long as the guest reads nothing, so it
+    /// belongs on a thread of its own.
+    pub close: Box<dyn FnOnce() + Send>,
 }
 
 /// All calls block. Use [`on`] from async code.
