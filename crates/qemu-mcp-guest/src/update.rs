@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,7 +21,11 @@ pub fn update(call: &Call, sha256: &str) -> Answer {
     let folder = folder(&program);
     let new = folder.join("qemu-mcp-guest.new.exe");
     let done = receive(call, &new).and_then(|done| {
-        if done.sha256 == sha256 { Ok(()) } else { Err(std::io::Error::other("the new helper was damaged on its way")) }
+        if done.sha256 != sha256 {
+            return Err(std::io::Error::other("the new helper was damaged on its way"));
+        }
+        // A VM that is switched off now must not come back with half a helper.
+        File::options().write(true).open(&new)?.sync_all()
     });
     if let Err(e) = done {
         let _ = std::fs::remove_file(&new);
