@@ -13,10 +13,11 @@ use qemu_mcp_proto::{GUEST_DIR, PORT_NAME};
 
 use crate::backend::{Libvirt, on};
 use crate::config::{BackendKind, Channel, Os};
-use crate::guest::Script;
+use crate::guest::{Script, tail};
 use crate::reply::{Reply, hinted};
 use crate::screen::difference;
 use crate::tools::Context;
+use crate::tools::files::decode;
 use crate::tools::screen::{grab, look, type_on_host};
 use crate::vm::Vm;
 
@@ -67,6 +68,10 @@ pub async fn run(cx: &Context, vm: &Arc<Vm>) -> Result<Reply> {
             Err(e) => lines.push(format!("The setup disk is still attached: {e:#}")),
         }
         lines.push("Drivers, guest agent and helper are installed.".into());
+        match script_log(cx, vm).await {
+            Ok(path) => lines.push(format!("Log of the setup script: {}", path.display())),
+            Err(e) => lines.push(format!("The setup script may not have ended: {e:#}")),
+        }
     }
     if !vm.guest.agent().ping().await {
         lines.push(
@@ -138,8 +143,6 @@ async fn install(cx: &Context, vm: &Arc<Vm>) -> Result<()> {
     loop {
         pause(2000).await;
         if vm.guest.ready().await {
-            // The script goes on after the helper runs.
-            pause(8000).await;
             return Ok(());
         }
         let waited = begin.elapsed();
@@ -193,6 +196,34 @@ fn write_image(path: &Path, helper: &Path) -> Result<()> {
     // libvirt may have given the old image to QEMU's user, so replace it instead of writing.
     let _ = std::fs::remove_file(path);
     std::fs::write(path, disk.into_inner()).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Waits for the end of the script, which goes on after the helper runs, and keeps its log.
+async fn script_log(cx: &Context, vm: &Arc<Vm>) -> Result<PathBuf> {
+    let begin = Instant::now();
+    let log = format!(r"{GUEST_DIR}\setup.log");
+    let path = crate::data_dir().join("setup").join(format!("{}.log", vm.name));
+    loop {
+        let mut bytes = Vec::new();
+        let result = vm
+            .guest
+            .read_file(&log, None, |part| {
+                bytes.extend_from_slice(part);
+                Ok(())
+            })
+            .await;
+        let text = decode(&bytes).unwrap_or_default();
+        std::fs::write(&path, &text)?;
+        if text.contains("== done") {
+            return Ok(path);
+        }
+        if begin.elapsed() > Duration::from_secs(120) {
+            result?;
+            bail!("its log ends with \"{}\"", tail(text.trim_end(), 200));
+        }
+        cx.progress(format!("Waiting for the end of the setup script, {} s", begin.elapsed().as_secs()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn inventory(vm: &Arc<Vm>) -> Result<PathBuf> {

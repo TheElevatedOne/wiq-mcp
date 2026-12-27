@@ -145,6 +145,12 @@ pub async fn capture(cx: &Context, args: CaptureArgs) -> Result<Reply> {
                 None => cx.output_dir(&vm)?,
             };
             std::fs::create_dir_all(&dir)?;
+            let files = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+            let mut same_name = files
+                .filter(|f| f.strip_prefix(&name).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-'])));
+            if let Some(file) = same_name.next() {
+                bail!("{file} from an earlier capture is in {} already. Choose another name", dir.display());
+            }
             if matches!(kind, Kind::UsbHost) && vm.state().usb.is_empty() {
                 return Err(hinted(
                     "usb_host only records devices that are in the VM, and there is none",

@@ -202,7 +202,8 @@ pub async fn processes(cx: &Context, args: ProcessesArgs) -> Result<Reply> {
         let Some(process) = &args.process else { bail!("name the process to kill") };
         let text = match (windows, process.parse::<u32>().is_ok()) {
             (true, true) => format!("taskkill.exe /T /F /PID {process}"),
-            (true, false) => format!("taskkill.exe /T /F /IM {}", ps_quote(process)),
+            (true, false) if process.contains('.') => format!("taskkill.exe /T /F /IM {}", ps_quote(process)),
+            (true, false) => format!("taskkill.exe /T /F /IM {}", ps_quote(&format!("{process}.exe"))),
             (false, true) => format!("kill {process}"),
             (false, false) => format!("pkill -x {}", ssh::quote(process)),
         };
@@ -229,7 +230,8 @@ pub async fn process_exists(vm: &Vm, process: &str) -> Result<bool> {
     let text = match (vm.config.os == Os::Windows, process.parse::<u32>().is_ok()) {
         (true, true) => format!("if (Get-Process -Id {process} -ErrorAction SilentlyContinue) {{ 'yes' }}"),
         (true, false) => {
-            let name = process.trim_end_matches(".exe");
+            let name = process.to_lowercase();
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
             format!("if (Get-Process -Name {} -ErrorAction SilentlyContinue) {{ 'yes' }}", ps_quote(name))
         }
         (false, true) => format!("kill -0 {process} 2>/dev/null && echo yes; true"),
@@ -373,9 +375,13 @@ pub async fn install_file(cx: &Context, args: InstallFileArgs) -> Result<Reply> 
     Ok(reply.and_text(format!("Recognised as {kind:?}. The installer stays in {remote}.")))
 }
 
+/// `-Wait` would also wait for the program that an installer starts at its end. The handle
+/// has to be read before the end, or there is no exit code.
 fn start_and_wait(file: &str, list: &str) -> String {
     let list = if list.is_empty() { String::new() } else { format!(" -ArgumentList @({list})") };
-    format!("$p = Start-Process -FilePath {file}{list} -PassThru -Wait\nexit $p.ExitCode")
+    format!(
+        "$p = Start-Process -FilePath {file}{list} -PassThru\n$null = $p.Handle\n$p.WaitForExit()\nexit $p.ExitCode"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,7 +436,7 @@ impl Installer {
             Self::Inno => &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
             Self::Nsis => &["/S"],
             Self::Burn => &["/quiet", "/norestart"],
-            Self::InstallShield => &["/s", "/v/qn"],
+            Self::InstallShield => &["/s", "/w", "/v/qn"],
             Self::Squirrel => &["--silent"],
             _ => return None,
         })

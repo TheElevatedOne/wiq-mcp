@@ -1,7 +1,7 @@
 //! The tools: one table for the MCP server, the terminal and the daemon.
 
 mod bridge;
-mod files;
+pub mod files;
 mod run;
 pub mod screen;
 mod ui;

@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{Context, screen};
+use super::{Context, run::script_for, screen};
 use crate::backend::{Power, on};
 use crate::config::{Channel, Guarded, Os};
 use crate::reply::{Reply, hinted, human_size};
@@ -128,8 +128,15 @@ pub async fn save(cx: &Context, args: SaveArgs) -> Result<Reply> {
         return Ok(Reply::text(format!("{} is not in use by this program, so there is nothing to save.", vm.name)));
     }
     if args.leave_running {
+        let ours = vm.state().ours.is_some();
         vm.release();
         vm.remember();
+        if !ours {
+            return Ok(Reply::text(format!(
+                "{} is free and keeps running, because somebody else started it.",
+                vm.name
+            )));
+        }
         let minutes = vm.global.defaults.idle_save_minutes;
         return Ok(Reply::text(format!(
             "{} is free and keeps running. It is saved after {minutes} min if nobody uses it.",
@@ -308,6 +315,7 @@ pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
     }
     match args.action {
         PowerAction::Shutdown => {
+            ask_for_foreign(cx, &vm, "Shut down").await?;
             let _ = vm.usb_detach(None).await;
             vm.shut_down(&cx.progress).await?;
         }
@@ -339,6 +347,28 @@ pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
     Ok(Reply::text(format!("{} is off, without a saved state. vm_start boots it.", vm.name)))
 }
 
+/// A VM that this program did not start belongs to the user, with everything open in it.
+async fn ask_for_foreign(cx: &Context, vm: &Vm, what: &str) -> Result<()> {
+    if vm.state().ours.is_some() || !on(&vm.backend, |b| b.power()).await?.is_on() {
+        return Ok(());
+    }
+    let question = format!("{what} the virtual machine {}? It was started by somebody else, not by qemu-mcp.", vm.name);
+    cx.consent(vm, Guarded::PowerOff, question).await
+}
+
+/// Seconds since the guest has booted.
+async fn uptime(vm: &Vm) -> Option<u64> {
+    if vm.config.channel() == Channel::Helper {
+        return vm.guest.info().await.ok().map(|i| i.uptime_s);
+    }
+    let text = match vm.config.os {
+        Os::Windows => "[int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds",
+        _ => "cut -d. -f1 /proc/uptime",
+    };
+    let output = vm.guest.run(script_for(vm, text), Duration::from_secs(20)).await.ok()?;
+    output.text().trim().parse().ok()
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RebootArgs {
@@ -347,37 +377,47 @@ pub struct RebootArgs {
 
 pub async fn reboot(cx: &Context, args: RebootArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
+    ask_for_foreign(cx, &vm, "Restart").await?;
+    if !vm.state().usb.is_empty() {
+        cx.progress("USB devices stay in the VM and are found again after the restart");
+    }
     let command = match vm.config.os {
         Os::Windows => "shutdown.exe /r /t 1 /f",
         _ => "systemctl reboot || reboot",
     };
-    let mut script = crate::guest::Script::powershell(command);
-    if vm.config.os != Os::Windows {
-        script.shell = qemu_mcp_proto::Shell::Cmd;
-    }
+    let begin = Instant::now();
+    let limit = vm.config.start_timeout(false);
     // The answer may get lost, because the guest goes down.
-    let _ = tokio::time::timeout(Duration::from_secs(20), vm.guest.run(script, Duration::from_secs(15))).await;
-    cx.progress("Restarting the guest");
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    vm.guest.disconnect().await;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(20), vm.guest.run(script_for(&vm, command), Duration::from_secs(15)))
+            .await;
     {
         let mut state = vm.state();
         state.jobs.clear();
         state.captures.clear();
         state.pipes.clear();
+        state.forwards.clear();
     }
-    let limit = vm.config.start_timeout(false);
-    let begin = Instant::now();
-    while !vm.guest.ready().await {
+    loop {
+        cx.progress(format!("Restarting the guest, {} s", begin.elapsed().as_secs()));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The old connection may look alive although nobody is behind it. While the guest
+        // still shuts down it answers too, so only a young guest counts.
+        vm.guest.disconnect().await;
+        if vm.guest.ready().await
+            && let Some(age) = uptime(&vm).await
+            && age <= begin.elapsed().as_secs()
+        {
+            break;
+        }
         if begin.elapsed() > limit {
             let reply =
                 Reply::failure(&hinted("the guest does not answer after the restart", "look at the screenshot"));
             return screen::look(cx, &vm, reply).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let reply =
-        Reply::text(format!("The guest was restarted and is ready after {} s.", begin.elapsed().as_secs() + 12));
+    let _ = vm.guest.sync_clock().await;
+    let reply = Reply::text(format!("The guest was restarted and is ready after {} s.", begin.elapsed().as_secs()));
     screen::look(cx, &vm, reply).await
 }
 
