@@ -116,7 +116,7 @@ tools! {
     "ui_tree" Reads ui::TreeArgs => ui::tree, "Controls of a window",
         "The controls of a window (UI Automation) with references such as @e12 for ui_act: buttons, fields, lists, their values and states. The most reliable way to operate a program.";
     "ui_act" Changes ui::ActArgs => ui::act, "Use a control",
-        "Press a button, set a field, toggle, select, expand, collapse, focus or scroll to a control that ui_tree returned. Works without moving the mouse and without focus.";
+        "Press a button, set a field, toggle, select, expand, collapse, focus or scroll to a control that ui_tree returned. Works without moving the mouse and without focus. If a control does not react to that, use click.";
     "launch" Changes ui::LaunchArgs => ui::launch, "Start a program with a window",
         "Start a program so that it is visible on the guest's desktop, wait for its window and return a screenshot. For commands whose output you want, use run.";
     "clipboard" Changes ui::ClipboardArgs => ui::clipboard, "Clipboard of the guest",

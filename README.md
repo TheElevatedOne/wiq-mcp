@@ -6,7 +6,8 @@ An MCP server with which Claude starts, sees and operates one of your QEMU virtu
 Windows software, clicking through a vendor's app, recording what it sends to a USB device, and saving the VM again.
 
 > [!WARNING]
-> Version 0.1.0 compiles, but it has not been run against a real virtual machine yet. Back up your VM before you try it.
+> Version 0.1.0 is young. It has been tested on Arch Linux with one Windows 11 VM and with small Linux VMs. Handing over a
+> real USB device has not been tried yet. Back up your VM before you use it.
 
 - **Uses the VM you have** – any libvirt domain, named in a config file. It continues from the saved state and saves
   again at the end, so Windows does not boot or shut down in normal use.
