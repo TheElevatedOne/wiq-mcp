@@ -12,6 +12,7 @@ qemu-mcp-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+futures-util.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

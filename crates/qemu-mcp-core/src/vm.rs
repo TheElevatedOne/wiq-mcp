@@ -129,6 +129,22 @@ struct Saved {
     config: String,
 }
 
+/// A VM that an earlier daemon has left running.
+pub struct Left {
+    pub name: String,
+    pub config: String,
+}
+
+pub fn left_behind() -> Vec<Left> {
+    let Ok(files) = std::fs::read_dir(crate::runtime_dir()) else { return Vec::new() };
+    let left = files.flatten().filter_map(|file| {
+        let name = file.file_name().to_str()?.strip_suffix(".json")?.to_owned();
+        let saved: Saved = serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok()?;
+        Some(Left { name, config: saved.config })
+    });
+    left.collect()
+}
+
 /// Keeps tools out of a VM that is being saved.
 struct Closing<'a>(&'a Vm);
 
@@ -333,6 +349,27 @@ impl Vm {
             Some(holder) if holder.session.id != session.id => Err(self.taken(&state)),
             _ => Ok(()),
         }
+    }
+
+    /// The other session that has the VM.
+    pub fn other_holder(&self, session: &Session) -> Option<Holder> {
+        self.state().holder.clone().filter(|h| h.session.id != session.id)
+    }
+
+    /// The user takes the VM from the session that has it.
+    pub fn take_from(&self, holder: &Holder, session: &Session) -> Result<()> {
+        {
+            let mut state = self.state();
+            if state.holder.as_ref().is_none_or(|h| h.session.id != holder.session.id || h.since != holder.since) {
+                bail!("{} has changed hands since the question was asked", self.name);
+            }
+            state.holder = None;
+        }
+        self.claim(session, "taken over in a terminal")?;
+        let text = "The user has taken it over in a terminal.";
+        self.state().farewell = Some((holder.session.id.clone(), text.into()));
+        self.remember();
+        Ok(())
     }
 
     fn taken(&self, state: &VmState) -> anyhow::Error {
@@ -628,7 +665,7 @@ impl Vm {
             Power::Off { saved: true } => hinted(
                 format!("{} could not continue from its saved state: {error:#}", self.name),
                 "the saved state was kept. Report this to the user; only they decide whether to discard it \
-                 (vm_power with action discard_saved_state) and boot Windows anew",
+                 (vm_power with action discard_saved_state) and boot the VM anew",
             ),
             Power::Off { saved: false } if saved => error.context(format!(
                 "{} could not be started, and the hypervisor has dropped its saved state as unusable",
@@ -781,6 +818,18 @@ impl Vm {
             }
         }
         self.end(progress).await
+    }
+
+    /// The user logs out or the computer shuts down. Later nobody could save the VM.
+    pub async fn save_for_good(self: &Arc<Self>) {
+        let _guard = self.lifecycle.lock().await;
+        if self.state().ours.is_none() {
+            return;
+        }
+        match self.end(&quiet()).await {
+            Ok(lines) => eprintln!("{}: {}", self.name, lines.join(" ")),
+            Err(e) => eprintln!("{}: {e:#}", self.name),
+        }
     }
 
     /// With `lifecycle` held.

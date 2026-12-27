@@ -1082,6 +1082,7 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
+ "futures-util",
  "qemu-mcp-core",
  "rmcp",
  "schemars",

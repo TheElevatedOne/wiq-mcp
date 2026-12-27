@@ -43,5 +43,13 @@ pub fn runtime_dir() -> PathBuf {
     #[cfg(test)]
     return testing::folder().join("run");
     #[cfg(not(test))]
-    dirs::runtime_dir().unwrap_or_else(state_dir).join("qemu-mcp")
+    {
+        // Without the variable, as under cron or sudo, there must not be a second daemon.
+        let usual = || {
+            // SAFETY: getuid has no preconditions.
+            let dir = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+            dir.is_dir().then_some(dir)
+        };
+        dirs::runtime_dir().or_else(usual).unwrap_or_else(state_dir).join("qemu-mcp")
+    }
 }
