@@ -487,7 +487,7 @@ async fn launching(desk: &Desk) -> Result<()> {
     }
     // A program that only runs once shows a document in the window that it has.
     let show = async |title: &str| {
-        let started = launch(&helper, PROGRAM, &["window", title, r"C:\test\typed"], false, 15_000).await?;
+        let started = launch(&helper, SILENT, &["window", title, r"C:\test\typed"], false, 15_000).await?;
         started.window.context("no window")
     };
     let (first, other) = (show("The first").await?, show("Another").await?);
