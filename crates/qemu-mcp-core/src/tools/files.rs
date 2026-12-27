@@ -180,29 +180,46 @@ pub struct ReadArgs {
 }
 
 pub async fn read(cx: &Context, args: ReadArgs) -> Result<Reply> {
-    const LIMIT: u64 = 32 << 20;
+    const LIMIT: usize = 32 << 20;
     let vm = cx.vm(&args.vm)?;
-    let mut bytes = Vec::new();
-    vm.guest
-        .read_file(&args.path, Some(LIMIT), |part| {
+    let start = async |max: usize| {
+        let mut bytes = Vec::new();
+        let keep = |part: &[u8]| {
             bytes.extend_from_slice(part);
             Ok(())
-        })
-        .await?;
-    let cut = bytes.len() as u64 >= LIMIT;
+        };
+        vm.guest.read_file(&args.path, Some(max as u64), keep).await?;
+        anyhow::Ok(bytes)
+    };
+    let mut bytes = match args.tail_lines {
+        Some(_) => vm.guest.read_end(&args.path, LIMIT).await?,
+        None => start(LIMIT).await?,
+    };
+    let mut cut = bytes.len() >= LIMIT;
+    if cut && args.tail_lines.is_some() {
+        // That a text is UTF-16 stands only at its beginning.
+        let mark = start(2).await?;
+        if matches!(mark[..], [0xff, 0xfe] | [0xfe, 0xff]) {
+            bytes.splice(..0, mark);
+        }
+    }
     let Some(mut text) = decode(&bytes) else {
+        let least = if cut { "at least " } else { "" };
         return Err(hinted(
-            format!("{} is not a text file ({})", args.path, human_size(bytes.len() as u64)),
+            format!("{} is not a text file ({least}{})", args.path, human_size(bytes.len() as u64)),
             "copy it to the host with file_pull",
         ));
     };
     if let Some(lines) = args.tail_lines {
         let all: Vec<&str> = text.lines().collect();
+        // What was left out before the wanted lines is nothing to talk about.
+        cut &= all.len() <= lines;
         text = all[all.len().saturating_sub(lines)..].join("\n");
     }
     let mut reply = Reply::text(from_guest(&args.path, &text));
     if cut {
-        reply = reply.and_text(format!("Only the first {} were read.", human_size(LIMIT)));
+        let part = if args.tail_lines.is_some() { "last" } else { "first" };
+        reply = reply.and_text(format!("Only the {part} {} were read.", human_size(LIMIT as u64)));
     }
     Ok(reply)
 }
