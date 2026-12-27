@@ -13,21 +13,92 @@ use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIRangeValuePattern, UIScrollItemPattern,
     UISelectionItemPattern, UITogglePattern, UIValuePattern,
 };
-use uiautomation::types::{ExpandCollapseState, Handle, ToggleState};
-use uiautomation::{UIAutomation, UIElement, UITreeWalker};
+use uiautomation::types::{ControlType, Handle, UIProperty};
+use uiautomation::variants::Variant;
+use uiautomation::{UIAutomation, UIElement, UITreeWalker, core::UICacheRequest};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, UIA_E_ELEMENTNOTAVAILABLE,
+    UIA_E_ELEMENTNOTENABLED, UIA_E_TIMEOUT,
+};
+use windows::core::Interface;
 
 use crate::session::{Answer, fault, fault_with, value};
 use crate::window;
 
 const PATIENCE: Duration = Duration::from_secs(25);
 
+/// How long UI Automation waits for a program to answer one question, in milliseconds.
+const ONE_ANSWER: u32 = 5000;
+
+/// More levels than any program has, and few enough for the stack.
+const DEEPEST: u32 = 200;
+
+/// All that `describe` needs. It comes with one call per control instead of one for each.
+const PROPERTIES: [UIProperty; 23] = [
+    UIProperty::BoundingRectangle,
+    UIProperty::ControlType,
+    UIProperty::Name,
+    UIProperty::AutomationId,
+    UIProperty::IsEnabled,
+    UIProperty::HasKeyboardFocus,
+    UIProperty::IsOffscreen,
+    UIProperty::IsPassword,
+    UIProperty::IsValuePatternAvailable,
+    UIProperty::ValueValue,
+    UIProperty::ValueIsReadOnly,
+    UIProperty::IsRangeValuePatternAvailable,
+    UIProperty::RangeValueValue,
+    UIProperty::RangeValueMinimum,
+    UIProperty::RangeValueMaximum,
+    UIProperty::RangeValueIsReadOnly,
+    UIProperty::IsInvokePatternAvailable,
+    UIProperty::IsTogglePatternAvailable,
+    UIProperty::ToggleToggleState,
+    UIProperty::IsSelectionItemPatternAvailable,
+    UIProperty::SelectionItemIsSelected,
+    UIProperty::IsExpandCollapsePatternAvailable,
+    UIProperty::ExpandCollapseExpandCollapseState,
+];
+
 type Work = Box<dyn FnOnce(&mut Worker) -> Answer + Send>;
 type Queue = Sender<(Work, Sender<Answer>)>;
 
 struct Worker {
     automation: UIAutomation,
+    walker: UITreeWalker,
+    request: UICacheRequest,
     known: HashMap<String, UIElement>,
+    /// The window to which they belong.
+    window: i64,
     next: u32,
+}
+
+impl Worker {
+    fn new() -> uiautomation::Result<Self> {
+        // SAFETY: called on a new thread. No pointers are passed.
+        let (automation, walker) = unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            if let Ok(automation) = automation.cast::<IUIAutomation2>() {
+                let _ = automation.SetTransactionTimeout(ONE_ANSWER);
+            }
+            let walker = automation.CreateTreeWalker(&automation.ControlViewCondition()?)?;
+            (UIAutomation::from(automation), UITreeWalker::from(walker))
+        };
+        let request = automation.create_cache_request()?;
+        for property in PROPERTIES {
+            request.add_property(property)?;
+        }
+        Ok(Self { automation, walker, request, known: HashMap::new(), window: 0, next: 1 })
+    }
+
+    fn remember(&mut self, element: UIElement) -> String {
+        let reference = format!("@e{}", self.next);
+        self.next += 1;
+        self.known.insert(reference.clone(), element);
+        reference
+    }
 }
 
 static WORKER: Mutex<Option<Queue>> = Mutex::new(None);
@@ -45,48 +116,69 @@ fn on_worker(work: impl FnOnce(&mut Worker) -> Answer + Send + 'static) -> Answe
         Ok(answer) => answer,
         Err(RecvTimeoutError::Timeout) => {
             *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            Err(fault_with("the program does not answer UI Automation", "it may be busy: look at a screenshot"))
+            Err(does_not_answer())
         }
-        Err(RecvTimeoutError::Disconnected) => Err(fault("UI Automation is not available")),
+        Err(RecvTimeoutError::Disconnected) => Err(fault("UI Automation has crashed")),
     }
 }
 
 fn start_worker() -> Queue {
     let (sender, queue) = channel::<(Work, Sender<Answer>)>();
     std::thread::spawn(move || {
-        let Ok(automation) = UIAutomation::new() else { return };
-        let mut worker = Worker { automation, known: HashMap::new(), next: 1 };
+        let mut worker = Worker::new();
         while let Ok((work, reply)) = queue.recv() {
-            let _ = reply.send(work(&mut worker));
+            let _ = reply.send(match &mut worker {
+                Ok(worker) => work(worker),
+                Err(e) => Err(fault(format!("UI Automation is not available: {e}"))),
+            });
         }
     });
     sender
 }
 
+/// The texts of Windows for these codes belong to something else.
+fn explain(e: uiautomation::Error) -> Fault {
+    match e.code() as u32 {
+        UIA_E_ELEMENTNOTENABLED => fault("this control is disabled"),
+        UIA_E_ELEMENTNOTAVAILABLE => fault_with("this control is gone", "call ui_tree again"),
+        UIA_E_TIMEOUT => does_not_answer(),
+        _ => fault(e),
+    }
+}
+
+fn does_not_answer() -> Fault {
+    fault_with("the program does not answer UI Automation", "it may be busy: look at a screenshot")
+}
+
 /// `hwnd` 0 means the window in front.
 pub fn tree(hwnd: i64, depth: u32, filter: Option<String>, max: usize) -> Answer {
     let hwnd = Some(hwnd).filter(|h| *h != 0).or_else(window::front).ok_or_else(|| fault("no window is open"))?;
+    if !window::exists(hwnd) {
+        return Err(fault("this window is gone"));
+    }
     on_worker(move |worker| {
-        let root = worker.automation.element_from_handle(Handle::from(hwnd as isize)).map_err(fault)?;
-        let walker = worker.automation.get_control_view_walker().map_err(fault)?;
+        // Leave time to answer with what was found.
+        let deadline = Instant::now() + PATIENCE - 2 * Duration::from_millis(ONE_ANSWER.into());
+        let root = worker.automation.element_from_handle(Handle::from(hwnd as isize)).map_err(explain)?;
+        let root = root.build_updated_cache(&worker.request).map_err(explain)?;
         // Old references end here: they belong to a picture of the window that is outdated.
         worker.known.clear();
+        worker.window = hwnd;
         let mut search = Search {
-            walker,
-            depth,
+            worker,
+            depth: depth.min(DEEPEST),
             max,
             filter: filter.map(|f| f.to_lowercase()),
             tree: Tree { nodes: Vec::new(), cut: false },
-            // Leave time to answer with what was found.
-            deadline: Instant::now() + PATIENCE - Duration::from_secs(5),
+            deadline,
         };
-        search.visit(worker, &root, 0, 0);
+        search.visit(&root, 0, 0);
         value(search.tree)
     })
 }
 
-struct Search {
-    walker: UITreeWalker,
+struct Search<'a> {
+    worker: &'a mut Worker,
     depth: u32,
     max: usize,
     filter: Option<String>,
@@ -94,8 +186,8 @@ struct Search {
     deadline: Instant,
 }
 
-impl Search {
-    fn visit(&mut self, worker: &mut Worker, element: &UIElement, steps: u32, level: u32) {
+impl Search<'_> {
+    fn visit(&mut self, element: &UIElement, steps: u32, level: u32) {
         if self.tree.nodes.len() >= self.max || Instant::now() > self.deadline {
             self.tree.cut = true;
             return;
@@ -115,7 +207,7 @@ impl Search {
             };
             if shown {
                 node.level = if self.filter.is_some() { 0 } else { level };
-                node.reference = worker.remember(element);
+                node.reference = self.worker.remember(element.clone());
                 self.tree.nodes.push(node);
                 below = level + 1;
             }
@@ -123,23 +215,20 @@ impl Search {
         if steps >= self.depth {
             return;
         }
-        let mut child = self.walker.get_first_child(element).ok();
-        while let Some(element) = child {
-            self.visit(worker, &element, steps + 1, below);
+        let mut child = self.worker.walker.get_first_child_build_cache(element, &self.worker.request);
+        while let Some(element) = self.found(child) {
+            self.visit(&element, steps + 1, below);
             if self.tree.cut {
                 return;
             }
-            child = self.walker.get_next_sibling(&element).ok();
+            child = self.worker.walker.get_next_sibling_build_cache(&element, &self.worker.request);
         }
     }
-}
 
-impl Worker {
-    fn remember(&mut self, element: &UIElement) -> String {
-        let reference = format!("@e{}", self.next);
-        self.next += 1;
-        self.known.insert(reference.clone(), element.clone());
-        reference
+    fn found(&mut self, element: uiautomation::Result<UIElement>) -> Option<UIElement> {
+        // At the end of a row there is no element, which is an error without a code.
+        self.tree.cut |= element.as_ref().is_err_and(|e| e.code() as u32 == UIA_E_TIMEOUT);
+        element.ok()
     }
 }
 
@@ -148,80 +237,90 @@ fn short(text: String) -> String {
     if text.chars().count() <= 120 { text } else { text.chars().take(120).chain(['…']).collect() }
 }
 
-/// Nothing if the element is already gone.
+/// From what came along with the element. Nothing if the element is already gone.
 fn describe(element: &UIElement) -> Option<Node> {
-    let rect = element.get_bounding_rectangle().ok()?;
-    let kind = element.get_control_type().map(|k| format!("{k:?}")).unwrap_or_else(|_| "Control".into());
+    let rect = element.get_cached_bounding_rectangle().ok()?;
+    let property = |which: UIProperty| -> Option<Variant> {
+        let raw: &IUIAutomationElement = element.as_ref();
+        // SAFETY: no pointers are passed.
+        unsafe { raw.GetCachedPropertyValueEx(which.into(), false) }.ok().map(Variant::from)
+    };
+    let flag = |which| property(which).and_then(|v| TryInto::<bool>::try_into(v).ok());
+    let is = |which| flag(which) == Some(true);
+    let is_not = |which| flag(which) == Some(false);
+    let number = |which| property(which).and_then(|v| TryInto::<i32>::try_into(v).ok()).unwrap_or(-1);
+    let real = |which| property(which).and_then(|v| TryInto::<f64>::try_into(v).ok()).unwrap_or(0.0);
+    let text = |which| property(which).and_then(|v| v.get_string().ok()).unwrap_or_default();
+
+    let kind = ControlType::try_from(number(UIProperty::ControlType));
+    let kind = kind.map_or_else(|_| "Control".into(), |k| format!("{k:?}"));
     let mut state = Vec::new();
     let mut can = Vec::new();
     let mut shown = None;
-    if let Ok(pattern) = element.get_pattern::<UIValuePattern>() {
-        let hidden = element.is_password().unwrap_or(false);
-        shown = if hidden {
+    if is(UIProperty::IsValuePatternAvailable) {
+        shown = if is(UIProperty::IsPassword) {
             Some("•••".into())
         } else {
-            pattern.get_value().ok().filter(|v| !v.is_empty()).map(short)
+            Some(text(UIProperty::ValueValue)).filter(|v| !v.is_empty()).map(short)
         };
-        if !pattern.is_readonly().unwrap_or(true) {
+        if is_not(UIProperty::ValueIsReadOnly) {
             can.push("set_value".to_owned());
         }
-    } else if let Ok(pattern) = element.get_pattern::<UIRangeValuePattern>() {
-        let range = (pattern.get_value(), pattern.get_minimum(), pattern.get_maximum());
-        if let (Ok(now), Ok(min), Ok(max)) = range {
-            shown = Some(format!("{now} ({min} to {max})"));
-        }
-        if !pattern.is_readonly().unwrap_or(true) {
+    } else if is(UIProperty::IsRangeValuePatternAvailable) {
+        let [now, min, max] =
+            [UIProperty::RangeValueValue, UIProperty::RangeValueMinimum, UIProperty::RangeValueMaximum].map(real);
+        shown = Some(format!("{now} ({min} to {max})"));
+        if is_not(UIProperty::RangeValueIsReadOnly) {
             can.push("set_value".into());
         }
     }
-    if element.get_pattern::<UIInvokePattern>().is_ok() {
+    if is(UIProperty::IsInvokePatternAvailable) {
         can.push("invoke".into());
     }
-    if let Ok(pattern) = element.get_pattern::<UITogglePattern>() {
+    if is(UIProperty::IsTogglePatternAvailable) {
         can.push("toggle".into());
-        state.push(
-            match pattern.get_toggle_state() {
-                Ok(ToggleState::On) => "on",
-                Ok(ToggleState::Off) => "off",
-                _ => "partly on",
-            }
-            .to_owned(),
-        );
+        let now = match number(UIProperty::ToggleToggleState) {
+            0 => "off",
+            1 => "on",
+            _ => "partly on",
+        };
+        state.push(now.to_owned());
     }
-    if let Ok(pattern) = element.get_pattern::<UISelectionItemPattern>() {
+    if is(UIProperty::IsSelectionItemPatternAvailable) {
         can.push("select".into());
-        if pattern.is_selected().unwrap_or(false) {
+        if is(UIProperty::SelectionItemIsSelected) {
             state.push("selected".into());
         }
     }
-    if let Ok(pattern) = element.get_pattern::<UIExpandCollapsePattern>() {
-        match pattern.get_state() {
-            Ok(ExpandCollapseState::Collapsed) => {
+    if is(UIProperty::IsExpandCollapsePatternAvailable) {
+        // 3 is a leaf, which can do neither.
+        match number(UIProperty::ExpandCollapseExpandCollapseState) {
+            0 => {
                 can.push("expand".into());
                 state.push("collapsed".into());
             }
-            Ok(ExpandCollapseState::Expanded | ExpandCollapseState::PartiallyExpanded) => {
+            1 | 2 => {
                 can.push("collapse".into());
                 state.push("expanded".into());
             }
             _ => {}
         }
     }
-    if !element.is_enabled().unwrap_or(true) {
+    if is_not(UIProperty::IsEnabled) {
         state.push("disabled".into());
     }
-    if element.has_keyboard_focus().unwrap_or(false) {
+    if is(UIProperty::HasKeyboardFocus) {
         state.push("focused".into());
     }
-    if element.is_offscreen().unwrap_or(false) {
+    if is(UIProperty::IsOffscreen) {
         state.push("offscreen".into());
     }
     Some(Node {
         reference: String::new(),
         level: 0,
         kind,
-        name: short(element.get_name().unwrap_or_default()),
-        id: element.get_automation_id().unwrap_or_default(),
+        name: short(text(UIProperty::Name)),
+        id: text(UIProperty::AutomationId),
         value: shown,
         state,
         can,
@@ -235,13 +334,16 @@ pub fn act(reference: String, act: UiAct, text: Option<String>) -> Answer {
         let Some(element) = worker.known.get(&reference).cloned() else {
             return Err(fault_with(format!("{reference} is unknown or outdated"), "call ui_tree again"));
         };
-        if describe(&element).is_none() {
-            return Err(fault_with(format!("the control {reference} is gone"), "call ui_tree again"));
+        let now = || element.build_updated_cache(&worker.request);
+        now().map_err(explain)?;
+        if act == UiAct::Focus {
+            // A control in a window behind others would not get what is typed.
+            window::bring_to_front(worker.window);
         }
         perform(&element, act, text.as_deref())?;
         std::thread::sleep(Duration::from_millis(150));
         // Pressing "Close" removes the button as well.
-        let mut node = describe(&element).unwrap_or(Node {
+        let mut node = now().ok().as_ref().and_then(describe).unwrap_or(Node {
             reference: String::new(),
             level: 0,
             kind: "Control".into(),
@@ -260,38 +362,36 @@ pub fn act(reference: String, act: UiAct, text: Option<String>) -> Answer {
 fn perform(element: &UIElement, act: UiAct, text: Option<&str>) -> Result<(), Fault> {
     let cannot =
         |what: &str| fault_with(format!("this control cannot {what}"), "ui_tree shows what each control can do");
-    match act {
+    let done = match act {
         UiAct::Invoke => {
             if let Ok(pattern) = element.get_pattern::<UIInvokePattern>() {
-                return pattern.invoke().map_err(fault);
+                pattern.invoke()
+            } else {
+                let old = element.get_pattern::<UILegacyIAccessiblePattern>().map_err(|_| cannot("be pressed"))?;
+                old.do_default_action()
             }
-            let old = element.get_pattern::<UILegacyIAccessiblePattern>().map_err(|_| cannot("be pressed"))?;
-            old.do_default_action().map_err(fault)
         }
         UiAct::SetValue => {
             let text = text.ok_or_else(|| fault("set_value needs a value"))?;
             if let Ok(pattern) = element.get_pattern::<UIValuePattern>() {
-                return pattern.set_value(text).map_err(fault);
+                pattern.set_value(text)
+            } else {
+                let range = element.get_pattern::<UIRangeValuePattern>().map_err(|_| cannot("take a value"))?;
+                range.set_value(text.parse().map_err(|_| fault("this control takes a number"))?)
             }
-            let range = element.get_pattern::<UIRangeValuePattern>().map_err(|_| cannot("take a value"))?;
-            range.set_value(text.parse().map_err(|_| fault("this control takes a number"))?).map_err(fault)
         }
-        UiAct::Toggle => {
-            element.get_pattern::<UITogglePattern>().map_err(|_| cannot("be toggled"))?.toggle().map_err(fault)
-        }
-        UiAct::Select => {
-            element.get_pattern::<UISelectionItemPattern>().map_err(|_| cannot("be selected"))?.select().map_err(fault)
-        }
-        UiAct::Expand => {
-            element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| cannot("expand"))?.expand().map_err(fault)
-        }
-        UiAct::Collapse => {
-            element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| cannot("collapse"))?.collapse().map_err(fault)
-        }
-        UiAct::Focus => element.set_focus().map_err(fault),
+        UiAct::Toggle => element.get_pattern::<UITogglePattern>().map_err(|_| cannot("be toggled"))?.toggle(),
+        UiAct::Select => element.get_pattern::<UISelectionItemPattern>().map_err(|_| cannot("be selected"))?.select(),
+        UiAct::Expand => element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| cannot("expand"))?.expand(),
+        UiAct::Collapse => element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| cannot("collapse"))?.collapse(),
+        UiAct::Focus => element.set_focus(),
         UiAct::ScrollIntoView => {
-            let item = element.get_pattern::<UIScrollItemPattern>().map_err(|_| cannot("be scrolled to"))?;
-            item.scroll_into_view().map_err(fault)
+            element.get_pattern::<UIScrollItemPattern>().map_err(|_| cannot("be scrolled to"))?.scroll_into_view()
         }
+    };
+    match done {
+        // Some buttons only answer when the dialog that they have opened is closed again.
+        Err(e) if act != UiAct::SetValue && e.code() as u32 == UIA_E_TIMEOUT => Ok(()),
+        done => done.map_err(explain),
     }
 }
