@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,9 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qemu_mcp_proto::{Fault, GUEST_DIR, JobInfo, Shell, script_command, windows_script};
-use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows::core::HSTRING;
 
 use crate::environment;
 use crate::group::Group;
@@ -186,33 +183,28 @@ pub fn quiet(program: &str, args: &[String], cwd: Option<&str>) -> Result<Comman
     {
         return Err(fault(format!("there is no folder {cwd}")));
     }
-    let mut command = Command::new(find(program, cwd));
-    command.args(args).creation_flags(CREATE_NO_WINDOW.0);
-    command.current_dir(cwd.map_or_else(environment::home, PathBuf::from));
+    let folder = cwd.map_or_else(environment::home, PathBuf::from);
+    let mut command = Command::new(find(program, &folder));
+    command.args(args).creation_flags(CREATE_NO_WINDOW.0).current_dir(folder);
     Ok(command)
 }
 
 /// Windows only completes the ending .exe, but many tools are scripts, such as npx.cmd. And
-/// it looks for a program from the folder of the helper, not from that of the command.
-fn find(program: &str, cwd: Option<&str>) -> OsString {
+/// it looks first into the folder of the helper, into which other programs may write.
+fn find(program: &str, folder: &Path) -> OsString {
     const ENDS: [&str; 4] = [".exe", ".cmd", ".bat", ".com"];
     let is_complete = ENDS.iter().any(|end| program.to_lowercase().ends_with(end));
     let ends: &[&str] = if is_complete { &[""] } else { &ENDS };
-    let names: Vec<String> = ends.iter().map(|end| format!("{program}{end}")).collect();
-    let in_path = || names.iter().find_map(|name| search_path(name));
-    let in_folder = || {
-        let folder = Path::new(cwd?);
-        names.iter().map(|name| folder.join(name)).find(|path| path.is_file())
+    let look = |folder: &Path| {
+        // Programs from the store are links that cannot be followed.
+        let is_there = |path: &PathBuf| std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir());
+        ends.iter().map(|end| folder.join(format!("{program}{end}"))).find(is_there)
     };
-    let found = if program.contains(['\\', '/']) { in_folder().or_else(in_path) } else { in_path().or_else(in_folder) };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let in_path = || std::env::split_paths(&path).find_map(|folder| look(&folder));
+    let found =
+        if program.contains(['\\', '/']) { look(folder).or_else(in_path) } else { in_path().or_else(|| look(folder)) };
     found.map_or_else(|| program.into(), PathBuf::into_os_string)
-}
-
-fn search_path(name: &str) -> Option<PathBuf> {
-    let mut buffer = [0u16; 1024];
-    // SAFETY: the buffer has the size that is passed.
-    let length = unsafe { SearchPathW(None, &HSTRING::from(name), None, Some(&mut buffer), None) } as usize;
-    (1..buffer.len()).contains(&length).then(|| OsString::from_wide(&buffer[..length]).into())
 }
 
 pub fn quote(word: &str) -> String {

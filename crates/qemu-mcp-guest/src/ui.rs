@@ -494,7 +494,8 @@ fn letters(text: &str) -> String {
 fn editable_text(element: &UIElement) -> Option<String> {
     let now = Cached(element);
     let kind = ControlType::try_from(now.number(UIProperty::ControlType)).ok()?;
-    if !matches!(kind, ControlType::Edit | ControlType::Document) || now.is(UIProperty::IsPassword) {
+    // Only what says that it is no password may be told.
+    if !matches!(kind, ControlType::Edit | ControlType::Document) || !now.is_not(UIProperty::IsPassword) {
         return None;
     }
     if now.is(UIProperty::IsValuePatternAvailable) {

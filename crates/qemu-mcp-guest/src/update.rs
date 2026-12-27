@@ -1,15 +1,15 @@
 use std::fs::File;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qemu_mcp_proto::{GUEST_DIR, TASK_NAME};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, TerminateProcess,
 };
 
 use crate::files::{receive, rename};
+use crate::jobs::quiet;
 use crate::session::{Answer, Call, fault, value};
 use crate::system::{Handle, another_instance};
 
@@ -51,7 +51,9 @@ pub fn update(call: &Call, sha256: &str) -> Answer {
         // The answer has to leave first.
         std::thread::sleep(Duration::from_millis(500));
         if stays_alive(&program) {
-            std::process::exit(0);
+            // At a normal exit the libraries clean up, and may wait for threads that are gone.
+            // SAFETY: this is the own process, and nothing of it is needed any more.
+            let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
         }
         // Better an old helper than none.
         let _ = rename(&program, &new);
@@ -76,16 +78,13 @@ pub fn take_over(old: &str) -> bool {
     if let Ok(old) = unsafe { OpenProcess(rights, false, old.parse().unwrap_or(0)) }.map(Handle) {
         old.wait(Some(Duration::from_secs(10)));
     }
+    // It does not start a task of which it thinks that it still runs, and says nothing.
+    std::thread::sleep(Duration::from_millis(300));
+    let words = ["/run", "/tn", TASK_NAME].map(String::from);
     for _ in 0..3 {
-        // It ignores this until it has noticed that the old helper has ended.
-        let run = Command::new("schtasks.exe")
-            .args(["/run", "/tn", TASK_NAME])
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !run.is_ok_and(|status| status.success()) {
+        let Ok(mut run) = quiet("schtasks.exe", &words, None) else { return false };
+        run.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if !run.status().is_ok_and(|status| status.success()) {
             return false;
         }
         for _ in 0..10 {

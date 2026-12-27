@@ -113,7 +113,8 @@ impl Desk {
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("WINEPREFIX", self.root.join("prefix"))
             .env("WINEDEBUG", std::env::var("QEMU_MCP_WINEDEBUG").unwrap_or("-all".into()))
-            .env("WINEDLLOVERRIDES", "mscoree=d;mshtml=d;winemenubuilder.exe=d");
+            // The last one lets a test put another program into its place.
+            .env("WINEDLLOVERRIDES", "mscoree=d;mshtml=d;winemenubuilder.exe=d;schtasks.exe=n,b");
         command
     }
 
@@ -141,17 +142,18 @@ impl Desk {
     }
 
     /// On this side of Wine.
-    fn helper_pid(&self) -> Result<u32> {
+    fn helper_pids(&self) -> Result<Vec<u32>> {
         let prefix = format!("WINEPREFIX={}", self.root.join("prefix").display());
+        let mut pids = Vec::new();
         for entry in std::fs::read_dir("/proc")?.flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
             let read = |name: &str| std::fs::read(entry.path().join(name)).unwrap_or_default();
             let is_helper = read("cmdline").split(|b| *b == 0).next().is_some_and(|p| p.ends_with(b"guest.exe"));
             if is_helper && read("environ").split(|b| *b == 0).any(|v| v == prefix.as_bytes()) {
-                return Ok(pid);
+                pids.push(pid);
             }
         }
-        bail!("the helper does not run")
+        Ok(pids)
     }
 
     /// What `open_channel` of a backend gives.
@@ -874,7 +876,7 @@ async fn slow_host(desk: &Desk) -> Result<()> {
 /// Memory and threads of the helper after many requests.
 async fn soak(desk: &Desk) -> Result<()> {
     let size = || -> Result<(u64, u64)> {
-        let pid = desk.helper_pid()?;
+        let pid = *desk.helper_pids()?.first().context("the helper does not run")?;
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
         let number = |name: &str| {
             let line = status.lines().find_map(|l| l.strip_prefix(name));
@@ -995,20 +997,34 @@ async fn update(desk: &Desk) -> Result<()> {
         ensure!(info.sha256 == sha256(&program), "the broken helper runs?");
         ensure!(std::fs::read(desk.disk(&helper_path()))? == program, "the old helper is not back");
     }
-    for round in 0..2 {
+    // The Task Scheduler of Wine starts nothing, so the new helper has to go on by itself.
+    // One that does its work is played by the test program.
+    let (scheduler, original) = (desk.disk(r"C:\windows\system32\schtasks.exe"), desk.disk(r"C:\test\schtasks.exe"));
+    if !original.exists() {
+        std::fs::copy(&scheduler, &original)?;
+    }
+    for (round, runs_tasks) in [(1, false), (2, true)] {
+        std::fs::remove_file(&scheduler)?;
+        std::fs::copy(if runs_tasks { desk.disk(SILENT) } else { original.clone() }, &scheduler)?;
         let newer = [program.as_slice(), &[round; 10]].concat();
         send(&newer, sha256(&newer)).await?;
         let begin = Instant::now();
-        loop {
-            let now = async { desk.connect().await?.ask::<Info>(Op::Info).await };
-            if now.await.is_ok_and(|info| info.sha256 == sha256(&newer)) {
-                break;
+        let helper = loop {
+            let helper = desk.connect().await;
+            if let Ok(helper) = helper
+                && helper.ask::<Info>(Op::Info).await.is_ok_and(|info| info.sha256 == sha256(&newer))
+            {
+                break helper;
             }
             ensure!(begin.elapsed() < Duration::from_secs(15), "the new helper does not answer");
             tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        println!("  the new one answers after {:?}", begin.elapsed());
+        };
+        let (_, started_by) = run(&helper, cmd("@echo [%QEMU_MCP_STARTED_BY%]")).await?;
+        println!("  the new one answers after {:?}, started by {started_by:?}", begin.elapsed());
+        ensure!(started_by.trim() == if runs_tasks { "[task]" } else { "[]" }, "the wrong one answers");
+        until("the end of the others", 5, || Ok((desk.helper_pids()?.len() == 1).then_some(())))?;
     }
+    std::fs::copy(&original, &scheduler)?;
     let helper = desk.connect().await?;
     let begin = Instant::now();
     while list(&helper, GUEST_DIR, Some("*.exe"), false).await? != ["qemu-mcp-guest.exe"] {
