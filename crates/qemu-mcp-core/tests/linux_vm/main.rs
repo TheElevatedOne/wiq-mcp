@@ -3,6 +3,7 @@
 
 mod channel;
 mod input;
+mod power;
 mod screen;
 
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ async fn running(name: &str) -> Result<Arc<Guest>> {
     match on(&guest.backend, |b| b.power()).await? {
         Power::Running => {}
         Power::Paused => on(&guest.backend, |b| b.pause(false)).await?,
-        _ => on(&guest.backend, |b| b.start()).await?,
+        _ => drop(on(&guest.backend, |b| b.start()).await?),
     }
     wait_for("the guest", Duration::from_secs(60), async || guest.ready().await).await?;
     Ok(guest)
