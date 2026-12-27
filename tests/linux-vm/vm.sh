@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Two small Alpine Linux VMs for testing the host side against a real QEMU, one with BIOS
 # and one with UEFI. They live in target/linux-vm and in a libvirt session of their own, so
-# they meet neither the user's VMs nor the user's qemu-mcp.
+# they meet neither the user's VMs nor the user's wiq-mcp.
 #
 #   tests/linux-vm/vm.sh build            download Alpine, set it up, define both VMs
 #   tests/linux-vm/vm.sh reset            define both VMs anew, with fresh disks
@@ -15,7 +15,7 @@ set -euo pipefail
 IMAGE=alpine-3.25.1-x86_64-tiny-r0.qcow2
 URL=https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/$IMAGE
 SHA512=b5a7672d0198ae33c8681652b58157a0ecb8b6d6731dff01cdda280df0279c96f51a85474b59fecd06d31e680159929d4bb526619eaa90f04aaf74c27cf51849
-VMS=(qemu-mcp-test-bios qemu-mcp-test-uefi)
+VMS=(wiq-mcp-test-bios wiq-mcp-test-uefi)
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -30,7 +30,7 @@ ln -sfnT "$state" "$short"
 in_test_env() {
     env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$short/run" XDG_CONFIG_HOME="$short/config" \
         XDG_CACHE_HOME="$short/cache" XDG_DATA_HOME="$short/data" XDG_STATE_HOME="$short/state" \
-        QEMU_MCP_CONFIG="$short/config.toml" QEMU_MCP_TEST_DIR="$short" "$@"
+        WIQ_MCP_CONFIG="$short/config.toml" WIQ_MCP_TEST_DIR="$short" "$@"
 }
 
 virsh() { in_test_env virsh -q -c qemu:///session "$@"; }
@@ -38,8 +38,8 @@ virsh() { in_test_env virsh -q -c qemu:///session "$@"; }
 build_helper() {
     local target=x86_64-unknown-linux-gnu
     RUSTFLAGS='-C target-feature=+crt-static' cargo build --release --locked --quiet --manifest-path "$root/Cargo.toml" \
-        --target $target -p qemu-mcp-test-helper
-    cp "$state/../$target/release/qemu-mcp-test-helper" "$state/helper"
+        --target $target -p wiq-mcp-test-helper
+    cp "$state/../$target/release/wiq-mcp-test-helper" "$state/helper"
 }
 
 # Boots the image once with a disk that holds its instructions.
@@ -47,10 +47,10 @@ make_base() {
     local image=$state/download/$IMAGE
     [[ -f $image ]] || curl -fL --progress-bar -o "$image" "$URL"
     sha512sum --quiet -c <<< "$SHA512  $image"
-    [[ -f $state/key ]] || ssh-keygen -q -t ed25519 -N '' -C qemu-mcp-test -f "$state/key"
+    [[ -f $state/key ]] || ssh-keygen -q -t ed25519 -N '' -C wiq-mcp-test -f "$state/key"
     build_helper
 
-    printf 'instance-id: qemu-mcp-test\nlocal-hostname: qemu-mcp-test\n' > "$state/meta-data"
+    printf 'instance-id: wiq-mcp-test\nlocal-hostname: wiq-mcp-test\n' > "$state/meta-data"
     xorriso -as mkisofs -quiet -V cidata -J -R -graft-points -o "$state/iso/seed.iso" "user-data=$here/provision.sh" \
         "meta-data=$state/meta-data" "helper=$state/helper" "key.pub=$state/key.pub"
     cp --reflink=auto "$image" "$state/base.part"
@@ -66,7 +66,7 @@ make_base() {
     fi
     mv "$state/base.part" "$state/base.qcow2"
     # The new system has another host key.
-    rm -f "$state/data/qemu-mcp/known_hosts"
+    rm -f "$state/data/wiq-mcp/known_hosts"
 }
 
 define() {
@@ -106,12 +106,12 @@ idle_save_minutes = 60
 # speaks the same protocol.
 [vm.bios]
 uri = "qemu:///session"
-domain = "qemu-mcp-test-bios"
+domain = "wiq-mcp-test-bios"
 confirm = { actions = [] }
 
 [vm.uefi]
 uri = "qemu:///session"
-domain = "qemu-mcp-test-uefi"
+domain = "wiq-mcp-test-uefi"
 confirm = { actions = [] }
 
 # A QEMU that the test starts itself.
@@ -122,8 +122,8 @@ os = "linux"
 guest = { $ssh, port = 20024 }
 END
     # Other ways into the first VM. One config names a VM only once.
-    printf '[vm.%s]\nuri = "qemu:///session"\ndomain = "qemu-mcp-test-bios"\nos = "linux"\n' agent > "$state/agent.toml"
-    printf '[vm.%s]\nuri = "qemu:///session"\ndomain = "qemu-mcp-test-bios"\nos = "linux"\nguest = { %s, port = 20022 }\n' \
+    printf '[vm.%s]\nuri = "qemu:///session"\ndomain = "wiq-mcp-test-bios"\nos = "linux"\n' agent > "$state/agent.toml"
+    printf '[vm.%s]\nuri = "qemu:///session"\ndomain = "wiq-mcp-test-bios"\nos = "linux"\nguest = { %s, port = 20022 }\n' \
         ssh "$ssh" > "$state/ssh.toml"
 }
 
@@ -138,7 +138,7 @@ case ${1:-} in
         for name in "${VMS[@]}"; do define "$name"; done
         ;;
     test)
-        in_test_env cargo test --locked --manifest-path "$root/Cargo.toml" -p qemu-mcp-core --test linux_vm -- \
+        in_test_env cargo test --locked --manifest-path "$root/Cargo.toml" -p wiq-mcp-core --test linux_vm -- \
             --ignored --test-threads=1 --nocapture "${@:2}"
         ;;
     do) in_test_env "${@:2}" ;;

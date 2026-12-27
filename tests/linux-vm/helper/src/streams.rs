@@ -9,8 +9,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
 
-use qemu_mcp_proto::{FileDone, FileEntry};
 use sha2::{Digest, Sha256};
+use wiq_mcp_proto::{FileDone, FileEntry};
 
 use crate::session::{Answer, ByteSender, Call, fault, hex, value};
 

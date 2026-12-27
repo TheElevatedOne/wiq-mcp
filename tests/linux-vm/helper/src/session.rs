@@ -6,10 +6,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use qemu_mcp_proto::{Decoder, Fault, Frame, Info, MAX_PAYLOAD, Op, PROTOCOL, VERSION, encode};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use wiq_mcp_proto::{Decoder, Fault, Frame, Info, MAX_PAYLOAD, Op, PROTOCOL, VERSION, encode};
 
 use crate::port::Port;
 use crate::{jobs, streams};

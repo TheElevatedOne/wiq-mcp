@@ -1,4 +1,4 @@
-//! Stands in for `qemu-mcp-guest.exe` in the Linux test VM: the same protocol over the same
+//! Stands in for `wiq-mcp-guest.exe` in the Linux test VM: the same protocol over the same
 //! kind of port, without windows and controls. It also paints test pictures and records what
 //! arrives from the virtual keyboard and pointer.
 
@@ -19,7 +19,7 @@ fn main() -> ExitCode {
         [] => serve(),
         ["events", file] => input::record(file),
         ["paint", kind] => paint::paint(kind),
-        _ => Err(std::io::Error::other("usage: qemu-mcp-test-helper [events FILE | paint bars|black|noise]")),
+        _ => Err(std::io::Error::other("usage: wiq-mcp-test-helper [events FILE | paint bars|black|noise]")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

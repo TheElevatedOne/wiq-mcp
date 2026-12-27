@@ -1,5 +1,0 @@
-# Lets members of the group libvirt read USB traffic, for `capture` with kind usb_host.
-# /dev/usbmon0 carries every USB device of the computer, keyboards included. qemu-mcp only
-# writes packets of devices that are attached to a VM, but any other program of these users
-# could read all of them.
-SUBSYSTEM=="usbmon", KERNEL=="usbmon[0-9]*", GROUP="libvirt", MODE="0640"

@@ -1,9 +1,10 @@
-# qemu-mcp
+# wiq-mcp
 
 ![Static Badge](https://img.shields.io/badge/CLAUDE-VIBECODED?style=for-the-badge&logo=claude&label=VIBECODED&labelColor=%23333333&color=%23de7356)
 
 An MCP server with which Claude starts, sees and operates one of your QEMU virtual machines by itself: installing
 Windows software, clicking through a vendor's app, recording what it sends to a USB device, and saving the VM again.
+The name stands for Windows 11, QEMU and MCP; Linux guests work too.
 
 > [!WARNING]
 > Version 0.1.0 is young. It has been tested on Arch Linux with one Windows 11 VM and with small Linux VMs. Handing over a
@@ -19,14 +20,14 @@ Windows software, clicking through a vendor's app, recording what it sends to a 
 - **Several sessions, one computer** – one session at a time uses a VM. It is saved after 15 minutes without use, or
   60 seconds after its session has ended, and it is not started when too little RAM is free.
 - **Asks before it destroys** – cutting the power, restoring a checkpoint and discarding a saved state need your answer.
-- **You come first** – `qemu-mcp vm save` in a terminal takes the VM from the session that has it, after one question.
+- **You come first** – `wiq-mcp vm save` in a terminal takes the VM from the session that has it, after one question.
 
 | Part | File | Use it for |
 | --- | --- | --- |
-| MCP server | `qemu-mcp serve` | Claude Code starts this, one per session |
-| Command line | `qemu-mcp <command>` | The same tools in a terminal, setup and diagnosis |
+| MCP server | `wiq-mcp serve` | Claude Code starts this, one per session |
+| Command line | `wiq-mcp <command>` | The same tools in a terminal, setup and diagnosis |
 | Daemon | started by the other two | Owns the VM, so a save survives the end of a session |
-| Guest helper | `qemu-mcp-guest.exe` | Windows, controls, programs and files inside a Windows guest |
+| Guest helper | `wiq-mcp-guest.exe` | Windows, controls, programs and files inside a Windows guest |
 
 ## Sections
 
@@ -50,9 +51,9 @@ Windows software, clicking through a vendor's app, recording what it sends to a 
 ## Building
 
 ```sh
-git clone https://github.com/TheElevatedOne/qemu-mcp && cd qemu-mcp
-make            # qemu-mcp
-make guest      # qemu-mcp-guest.exe
+git clone https://github.com/TheElevatedOne/wiq-mcp && cd wiq-mcp
+make            # wiq-mcp
+make guest      # wiq-mcp-guest.exe
 sudo make install PREFIX=/usr/local
 ```
 
@@ -61,7 +62,7 @@ system-wide. With rustup and a MinGW compiler of your own, this does the same:
 
 ```sh
 rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu -p qemu-mcp-guest
+cargo build --release --target x86_64-pc-windows-gnu -p wiq-mcp-guest
 ```
 
 ## Quick start
@@ -69,42 +70,42 @@ cargo build --release --target x86_64-pc-windows-gnu -p qemu-mcp-guest
 1. Write the config. A VM needs only its section, named like the libvirt domain:
 
    ```sh
-   mkdir -p ~/.config/qemu-mcp
-   echo '[vm.win11]' > ~/.config/qemu-mcp/config.toml
+   mkdir -p ~/.config/wiq-mcp
+   echo '[vm.win11]' > ~/.config/wiq-mcp/config.toml
    ```
 
 2. Prepare the guest. This starts the VM, adds two channels to its definition, installs the serial driver, the QEMU
    guest agent and the helper, turns off sleep, lock screen and automatic updates, and saves the VM:
 
    ```sh
-   qemu-mcp setup win11
-   qemu-mcp doctor win11
+   wiq-mcp setup win11
+   wiq-mcp doctor win11
    ```
 
-   Run `setup` again after an update of qemu-mcp. It changes only what is missing.
+   Run `setup` again after an update of wiq-mcp. It changes only what is missing.
 
 3. Tell Claude Code about it:
 
    ```sh
-   claude mcp add --scope user qemu-mcp -- qemu-mcp serve
+   claude mcp add --scope user wiq-mcp -- wiq-mcp serve
    ```
 
 4. Ask for something that needs Windows, or try it in a terminal:
 
    ```sh
-   qemu-mcp vm start
-   qemu-mcp run 'Get-ComputerInfo OsName'
-   qemu-mcp shot desktop.png
-   qemu-mcp vm save
+   wiq-mcp vm start
+   wiq-mcp run 'Get-ComputerInfo OsName'
+   wiq-mcp shot desktop.png
+   wiq-mcp vm save
    ```
 
    Every command has `--help` and `--json`. Its exit code is 0 only if it worked.
 
-`skill/qemu-mcp` is a Claude skill with recipes. Copy or link it into `~/.claude/skills`.
+`skill/wiq-mcp` is a Claude skill with recipes. Copy or link it into `~/.claude/skills`.
 
 ## Tools
 
-`qemu-mcp tools` lists them, `qemu-mcp tools <name>` shows the arguments, and `qemu-mcp call <name> '<json>'` calls one.
+`wiq-mcp tools` lists them, `wiq-mcp tools <name>` shows the arguments, and `wiq-mcp call <name> '<json>'` calls one.
 
 | Purpose | Tools |
 | --- | --- |
@@ -118,8 +119,8 @@ cargo build --release --target x86_64-pc-windows-gnu -p qemu-mcp-guest
 
 ## Configuration
 
-`~/.config/qemu-mcp/config.toml`, or the file that `QEMU_MCP_CONFIG` names. The program does not create it.
-`qemu-mcp config example` prints [one with every key](data/config.example.toml), `qemu-mcp config check` checks yours.
+`~/.config/wiq-mcp/config.toml`, or the file that `WIQ_MCP_CONFIG` names. The program does not create it.
+`wiq-mcp config example` prints [one with every key](data/config.example.toml), `wiq-mcp config check` checks yours.
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -144,7 +145,7 @@ its own list of known hosts; `~/.ssh` is not touched.
 Hooks run in the folder of the session, for at most 60 seconds each. A VM that is in use keeps the config it was started
 with; a change of the file counts after the next save.
 
-Logs of every action, with screenshots, are in `~/.local/state/qemu-mcp/runs`. The last 20 runs are kept.
+Logs of every action, with screenshots, are in `~/.local/state/wiq-mcp/runs`. The last 20 runs are kept.
 
 ## USB captures
 
@@ -155,13 +156,13 @@ permission once:
 
 ```sh
 echo usbmon | sudo tee /etc/modules-load.d/usbmon.conf
-sudo cp packaging/60-qemu-mcp-usbmon.rules /etc/udev/rules.d/
+sudo cp packaging/60-wiq-mcp-usbmon.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo modprobe usbmon
 ```
 
 > [!CAUTION]
 > With this rule every program of the group `libvirt` can read all USB traffic, including what you type on a USB
-> keyboard. qemu-mcp itself only writes packets of devices that are attached to a VM.
+> keyboard. wiq-mcp itself only writes packets of devices that are attached to a VM.
 
 `capture mark "brightness 40%"` writes a label with a timestamp into `<capture>.actions.json`, in the format that
 [usb-rea][usb-rea] reads.
@@ -170,7 +171,7 @@ sudo udevadm control --reload && sudo modprobe usbmon
 
 - Only devices in `usb.allow` can be attached, only the configured folders can be read or written, and the only commands
   that run on the host are your hooks, `ssh` for guests that use it, and `systemd-run` for the daemon.
-- A VM that was already running when qemu-mcp came is never saved or stopped by it.
+- A VM that was already running when wiq-mcp came is never saved or stopped by it.
 - If a saved state cannot be resumed, it is kept, and you decide.
 - Text that comes out of the VM is marked as data for Claude. It is still text that a model reads: use `vm_network` and
   checkpoints for programs that you do not trust.
@@ -180,7 +181,7 @@ sudo udevadm control --reload && sudo modprobe usbmon
 
 - Shutting the computer down while a VM runs cuts the power of the VM. To have it saved instead, set `ON_SHUTDOWN=suspend`
   and `ON_BOOT=ignore` in `/etc/conf.d/libvirt-guests` (other distributions: `/etc/default` or `/etc/sysconfig`) and
-  enable `libvirt-guests.service`. When you only log out, qemu-mcp saves the VM.
+  enable `libvirt-guests.service`. When you only log out, wiq-mcp saves the VM.
 - The virtual keyboard knows the US layout only. Text typed through the helper can hold any character.
 - Checkpoints are external snapshots: each one adds files next to the disk, as large as the VM's memory.
 - The QMP backend offers screen, mouse, keyboard, USB and pausing, nothing inside the guest.

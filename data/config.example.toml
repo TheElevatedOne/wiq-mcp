@@ -1,4 +1,4 @@
-# qemu-mcp: ~/.config/qemu-mcp/config.toml
+# wiq-mcp: ~/.config/wiq-mcp/config.toml
 # Every value has a default. A VM needs only its section, for example:
 #
 #   [vm.win11]
@@ -11,7 +11,7 @@ idle_save_minutes = 15           # save a VM that nobody has used for this long,
 busy_limit_minutes = 240         # jobs and captures keep it awake, but no longer than this
 min_free_ram_gb = 3              # has to stay free after the VM has started
 max_text = 20000                 # characters in one answer, the rest goes into a file
-# guest_helper = "~/qemu-mcp-guest.exe"   # if it is not beside qemu-mcp or in ../lib/qemu-mcp
+# guest_helper = "~/wiq-mcp-guest.exe"   # if it is not beside wiq-mcp or in ../lib/wiq-mcp
 
 # ---------------------------------------------------------------- Windows, libvirt
 
@@ -55,7 +55,7 @@ uri = "qemu:///session"
 domain = "debian13"
 os = "linux"
 lifecycle = { start = "boot", stop = "shutdown" }
-guest = { channel = "ssh", user = "me", key = "~/.local/share/qemu-mcp/keys/debian" }
+guest = { channel = "ssh", user = "me", key = "~/.local/share/wiq-mcp/keys/debian" }
 
 # ---------------------------------------------------------------- any QEMU process
 

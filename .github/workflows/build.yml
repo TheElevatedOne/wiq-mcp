@@ -1,4 +1,4 @@
-# Builds qemu-mcp on Arch Linux and its helper for Windows guests, and lints both.
+# Builds wiq-mcp on Arch Linux and its helper for Windows guests, and lints both.
 name: Build
 
 on:
@@ -38,13 +38,13 @@ jobs:
         run: cargo test --locked
       - name: Completions are up to date
         run: |
-          ./target/release/qemu-mcp completions bash | diff - completions/qemu-mcp.bash
-          ./target/release/qemu-mcp completions zsh | diff - completions/_qemu-mcp
-          ./target/release/qemu-mcp completions fish | diff - completions/qemu-mcp.fish
+          ./target/release/wiq-mcp completions bash | diff - completions/wiq-mcp.bash
+          ./target/release/wiq-mcp completions zsh | diff - completions/_wiq-mcp
+          ./target/release/wiq-mcp completions fish | diff - completions/wiq-mcp.fish
       - uses: actions/upload-artifact@v4
         with:
-          name: qemu-mcp-linux-x86_64
-          path: target/release/qemu-mcp
+          name: wiq-mcp-linux-x86_64
+          path: target/release/wiq-mcp
 
   guest:
     name: Helper (Windows x86_64)
@@ -67,9 +67,9 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: |
-          cargo build --release --locked --target x86_64-pc-windows-gnu -p qemu-mcp-guest
-          cargo clippy --release --locked --target x86_64-pc-windows-gnu -p qemu-mcp-guest
+          cargo build --release --locked --target x86_64-pc-windows-gnu -p wiq-mcp-guest
+          cargo clippy --release --locked --target x86_64-pc-windows-gnu -p wiq-mcp-guest
       - uses: actions/upload-artifact@v4
         with:
-          name: qemu-mcp-guest-windows-x86_64
-          path: target/x86_64-pc-windows-gnu/release/qemu-mcp-guest.exe
+          name: wiq-mcp-guest-windows-x86_64
+          path: target/x86_64-pc-windows-gnu/release/wiq-mcp-guest.exe

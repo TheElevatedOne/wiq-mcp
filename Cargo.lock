@@ -1076,82 +1076,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
-name = "qemu-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "clap_complete",
- "futures-util",
- "libc",
- "qemu-mcp-core",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "qemu-mcp-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "dirs",
- "fatfs",
- "flate2",
- "futures-util",
- "image",
- "libc",
- "nusb",
- "qemu-mcp-proto",
- "roxmltree",
- "schemars",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-tungstenite",
- "toml",
- "virt",
-]
-
-[[package]]
-name = "qemu-mcp-guest"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "qemu-mcp-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "uiautomation",
- "windows",
-]
-
-[[package]]
-name = "qemu-mcp-proto"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "qemu-mcp-test-helper"
-version = "0.1.0"
-dependencies = [
- "libc",
- "qemu-mcp-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2104,6 +2028,82 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "wiq-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "clap_complete",
+ "futures-util",
+ "libc",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiq-mcp-core",
+]
+
+[[package]]
+name = "wiq-mcp-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "dirs",
+ "fatfs",
+ "flate2",
+ "futures-util",
+ "image",
+ "libc",
+ "nusb",
+ "roxmltree",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "virt",
+ "wiq-mcp-proto",
+]
+
+[[package]]
+name = "wiq-mcp-guest"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uiautomation",
+ "windows",
+ "wiq-mcp-proto",
+]
+
+[[package]]
+name = "wiq-mcp-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wiq-mcp-test-helper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "wiq-mcp-proto",
+]
 
 [[package]]
 name = "wit-bindgen"

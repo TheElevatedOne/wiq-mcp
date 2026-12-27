@@ -5,7 +5,7 @@ exec > /dev/ttyS0 2>&1
 set -ex
 
 mount -o ro "$(findfs LABEL=cidata)" /mnt
-install -m 755 /mnt/helper /usr/local/bin/qemu-mcp-test-helper
+install -m 755 /mnt/helper /usr/local/bin/wiq-mcp-test-helper
 install -d -m 700 /root/.ssh
 install -m 600 /mnt/key.pub /root/.ssh/authorized_keys
 umount /mnt
@@ -29,9 +29,9 @@ chmod 755 /usr/local/bin/autologin
 sed -i '/^tty1:/d' /etc/inittab
 cat >> /etc/inittab <<'END'
 tty1::respawn:/sbin/getty -n -l /usr/local/bin/autologin 38400 tty1
-::respawn:/usr/local/bin/qemu-mcp-test-helper
+::respawn:/usr/local/bin/wiq-mcp-test-helper
 END
-printf 'usbhid\nxhci_pci\nvirtio_gpu\nvirtio_console\n' > /etc/modules-load.d/qemu-mcp-test.conf
+printf 'usbhid\nxhci_pci\nvirtio_gpu\nvirtio_console\n' > /etc/modules-load.d/wiq-mcp-test.conf
 
 sync
 echo "The test VM is ready."

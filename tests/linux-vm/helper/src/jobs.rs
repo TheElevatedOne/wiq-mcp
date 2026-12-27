@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use qemu_mcp_proto::{Fault, JobInfo, Shell};
+use wiq_mcp_proto::{Fault, JobInfo, Shell};
 
 use crate::session::{Answer, Call, fault, value};
 
@@ -51,7 +51,7 @@ pub fn start(
 ) -> Answer {
     let mut jobs = JOBS.lock().unwrap();
     let number = jobs.keys().next_back().map_or(1, |n| n + 1);
-    let folder = PathBuf::from("/var/tmp/qemu-mcp-jobs").join(std::process::id().to_string());
+    let folder = PathBuf::from("/var/tmp/wiq-mcp-jobs").join(std::process::id().to_string());
     std::fs::create_dir_all(&folder).map_err(fault)?;
     let output = folder.join(format!("{number}.txt"));
     let file = File::create(&output).map_err(fault)?;

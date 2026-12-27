@@ -36,7 +36,7 @@
     </interface>
     <serial type='file'><source path='@DIR@/@NAME@.log'/></serial>
     <channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>
-    <channel type='unix'><target type='virtio' name='org.qemu-mcp.helper.0'/></channel>
+    <channel type='unix'><target type='virtio' name='org.wiq-mcp.helper.0'/></channel>
     <input type='tablet' bus='usb'/>
     <graphics type='spice'><listen type='socket'/><gl enable='no'/></graphics>
     <video><model type='virtio' heads='1' primary='yes'/></video>

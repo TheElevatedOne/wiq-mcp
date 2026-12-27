@@ -40,27 +40,27 @@ $(MINGW_GCC):
 	    done
 
 guest: toolchain
-	$(GUEST_ENV) $(GUEST_CARGO) build --release --locked --target $(TARGET) -p qemu-mcp-guest
+	$(GUEST_ENV) $(GUEST_CARGO) build --release --locked --target $(TARGET) -p wiq-mcp-guest
 
 guest-clippy: toolchain
-	$(GUEST_ENV) $(GUEST_CARGO) clippy --release --locked --target $(TARGET) -p qemu-mcp-guest
+	$(GUEST_ENV) $(GUEST_CARGO) clippy --release --locked --target $(TARGET) -p wiq-mcp-guest
 
 # Runs the helper under Wine on an invisible display. Needs wine and gamescope.
 guest-test: toolchain
-	$(GUEST_ENV) $(GUEST_CARGO) build --release --locked --target $(TARGET) -p qemu-mcp-guest --bins --examples
-	cargo test --locked -p qemu-mcp-core --test guest_wine -- --ignored --nocapture
+	$(GUEST_ENV) $(GUEST_CARGO) build --release --locked --target $(TARGET) -p wiq-mcp-guest --bins --examples
+	cargo test --locked -p wiq-mcp-core --test guest_wine -- --ignored --nocapture
 
 completions: host
-	target/release/qemu-mcp completions bash > completions/qemu-mcp.bash
-	target/release/qemu-mcp completions zsh > completions/_qemu-mcp
-	target/release/qemu-mcp completions fish > completions/qemu-mcp.fish
+	target/release/wiq-mcp completions bash > completions/wiq-mcp.bash
+	target/release/wiq-mcp completions zsh > completions/_wiq-mcp
+	target/release/wiq-mcp completions fish > completions/wiq-mcp.fish
 
 install:
-	install -Dm755 target/release/qemu-mcp $(DESTDIR)$(PREFIX)/bin/qemu-mcp
-	install -Dm644 target/$(TARGET)/release/qemu-mcp-guest.exe $(DESTDIR)$(PREFIX)/lib/qemu-mcp/qemu-mcp-guest.exe
-	install -Dm644 data/config.example.toml $(DESTDIR)$(PREFIX)/share/qemu-mcp/config.example.toml
-	install -Dm644 packaging/60-qemu-mcp-usbmon.rules $(DESTDIR)$(PREFIX)/share/qemu-mcp/60-qemu-mcp-usbmon.rules
-	install -Dm644 skill/qemu-mcp/SKILL.md $(DESTDIR)$(PREFIX)/share/qemu-mcp/skill/qemu-mcp/SKILL.md
-	install -Dm644 completions/qemu-mcp.bash $(DESTDIR)$(PREFIX)/share/bash-completion/completions/qemu-mcp
-	install -Dm644 completions/_qemu-mcp $(DESTDIR)$(PREFIX)/share/zsh/site-functions/_qemu-mcp
-	install -Dm644 completions/qemu-mcp.fish $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/qemu-mcp.fish
+	install -Dm755 target/release/wiq-mcp $(DESTDIR)$(PREFIX)/bin/wiq-mcp
+	install -Dm644 target/$(TARGET)/release/wiq-mcp-guest.exe $(DESTDIR)$(PREFIX)/lib/wiq-mcp/wiq-mcp-guest.exe
+	install -Dm644 data/config.example.toml $(DESTDIR)$(PREFIX)/share/wiq-mcp/config.example.toml
+	install -Dm644 packaging/60-wiq-mcp-usbmon.rules $(DESTDIR)$(PREFIX)/share/wiq-mcp/60-wiq-mcp-usbmon.rules
+	install -Dm644 skill/wiq-mcp/SKILL.md $(DESTDIR)$(PREFIX)/share/wiq-mcp/skill/wiq-mcp/SKILL.md
+	install -Dm644 completions/wiq-mcp.bash $(DESTDIR)$(PREFIX)/share/bash-completion/completions/wiq-mcp
+	install -Dm644 completions/_wiq-mcp $(DESTDIR)$(PREFIX)/share/zsh/site-functions/_wiq-mcp
+	install -Dm644 completions/wiq-mcp.fish $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/wiq-mcp.fish

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use qemu_mcp_proto::PORT_NAME;
+use wiq_mcp_proto::PORT_NAME;
 
 pub struct Port(File);
 

@@ -1,26 +1,26 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/qemu-mcp-proto",
-    "crates/qemu-mcp-core",
-    "crates/qemu-mcp",
-    "crates/qemu-mcp-guest",
+    "crates/wiq-mcp-proto",
+    "crates/wiq-mcp-core",
+    "crates/wiq-mcp",
+    "crates/wiq-mcp-guest",
     "tests/linux-vm/helper",
 ]
 # The guest helper is a Windows program: `make guest` builds it. The one for the tests is
 # built by tests/linux-vm/vm.sh.
-default-members = ["crates/qemu-mcp-proto", "crates/qemu-mcp-core", "crates/qemu-mcp"]
+default-members = ["crates/wiq-mcp-proto", "crates/wiq-mcp-core", "crates/wiq-mcp"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/TheElevatedOne/qemu-mcp"
+repository = "https://github.com/TheElevatedOne/wiq-mcp"
 publish = false
 
 [workspace.dependencies]
-qemu-mcp-proto = { path = "crates/qemu-mcp-proto" }
-qemu-mcp-core = { path = "crates/qemu-mcp-core" }
+wiq-mcp-proto = { path = "crates/wiq-mcp-proto" }
+wiq-mcp-core = { path = "crates/wiq-mcp-core" }
 anyhow = "1"
 base64 = "0.22"
 chrono = "0.4"
