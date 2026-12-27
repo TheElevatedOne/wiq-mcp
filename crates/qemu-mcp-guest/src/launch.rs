@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::jobs::{new_folder, quote};
-use crate::session::{Answer, Call, fault, value};
+use crate::session::{Answer, Call, fault, fault_with, value};
 use crate::starter::{self, How, Progress, Request};
 use crate::system::Handle;
 use crate::window;
@@ -26,6 +26,7 @@ pub struct What {
 
 pub fn launch(call: &Call, what: What, limited: bool, window_wait_ms: u64) -> Answer {
     let before: HashSet<i64> = window::list().iter().map(|w| w.hwnd).collect();
+    let front = window::front();
     let folder = new_folder().map_err(fault)?;
     let What { program, args, cwd, env } = what;
     let request = Request { program, args, cwd, env, how: How::Visible { watch_ms: window_wait_ms + 5000 } };
@@ -42,7 +43,8 @@ pub fn launch(call: &Call, what: What, limited: bool, window_wait_ms: u64) -> An
                 Ok(Some(progress)) => {
                     has_started = true;
                     now = progress;
-                    ended = now.exit_code.map(|_| Instant::now());
+                    // Without a process the work has gone to a program that was already running.
+                    ended = (now.exit_code.is_some() || now.pid == 0).then(Instant::now);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -65,6 +67,16 @@ pub fn launch(call: &Call, what: What, limited: bool, window_wait_ms: u64) -> An
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = std::fs::remove_dir_all(&folder);
+    if found.is_none() && !has_started {
+        return Err(fault_with(
+            format!("Windows has not started {} for {} seconds", request.program, begin.elapsed().as_secs()),
+            "it may ask the user something first: take a screenshot",
+        ));
+    }
+    if ended.is_some() {
+        // The program that was already running shows it in the window that it has.
+        found = found.or_else(|| window::list().into_iter().find(|w| w.focused && Some(w.hwnd) != front));
+    }
     // A program that a background process has started may stay behind the other windows.
     let found = found.map(|w| window::bring_to_front(w.hwnd).unwrap_or(w));
     value(Launched { pid: now.pid, window: found, exit_code: now.exit_code })
