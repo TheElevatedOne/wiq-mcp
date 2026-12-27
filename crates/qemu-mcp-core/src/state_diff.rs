@@ -129,8 +129,8 @@ fn describe_value(name: &str, data: &str) -> String {
     }
 }
 
-fn is_noise(name: &str) -> bool {
-    const PLACES: [&str; 22] = [
+pub fn is_noise(name: &str) -> bool {
+    const PLACES: [&str; 31] = [
         r"\appdata\local\temp\",
         r"\appdata\local\microsoft\windows\",
         r"\appdata\local\packages\",
@@ -144,6 +144,15 @@ fn is_noise(name: &str) -> bool {
         r"\programdata\usoprivate",
         r"\programdata\qemu-mcp",
         r"\programdata\package cache\",
+        r"\programdata\microsoft\edgeupdate",
+        r"\programdata\microsoft\windows\apprepository",
+        r"\programdata\microsoft\windows\wfp",
+        r"\programdata\regid.1991-06.com.microsoft",
+        r"\cryptneturlcache\",
+        r"\microsoft.winget.source_",
+        r"\drivers\driverdata\logfiles",
+        r"\windows\prefetch\",
+        r"\windows\logs\",
         r"\ntuser.dat",
         r"\microsoft\windows\currentversion\explorer",
         r"\microsoft\windows nt\currentversion\notifications",

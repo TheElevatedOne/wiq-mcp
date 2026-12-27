@@ -678,7 +678,12 @@ impl Vm {
         let deadline = Instant::now() + self.config.start_timeout(resumed);
         let channel = self.config.channel();
         progress("Waiting for the guest".into());
+        // Before `setup` nobody inside could answer.
+        let deaf = channel == Channel::Helper && !self.has_helper_port().await;
         let ready = loop {
+            if deaf {
+                break false;
+            }
             let ready = match channel {
                 // Nobody inside answers, so the first picture has to do.
                 Channel::None => on(&self.backend, |b| b.screenshot()).await.is_ok_and(|p| !is_blank(&p)),
@@ -696,7 +701,11 @@ impl Vm {
             return Ok(lines);
         }
         if !ready {
-            let doctor = format!("`qemu-mcp doctor {}` names what is missing", self.name);
+            let doctor = if deaf {
+                format!("run `qemu-mcp setup {}` once", self.name)
+            } else {
+                format!("`qemu-mcp doctor {}` names what is missing", self.name)
+            };
             lines.push(format!("The guest does not answer. Only screenshot, mouse and keyboard work; {doctor}."));
             return Ok(lines);
         }
@@ -713,6 +722,12 @@ impl Vm {
             }
         }
         Ok(lines)
+    }
+
+    /// Whether the running VM has the device through which the helper talks. Yes in doubt.
+    async fn has_helper_port(&self) -> bool {
+        let ports = on(&self.backend, |b| b.libvirt().map(|l| l.channels(false)).transpose()).await;
+        !matches!(ports, Ok(Some(ports)) if ports.iter().all(|p| p != qemu_mcp_proto::PORT_NAME))
     }
 
     /// Sends a newer helper into the guest. Returns whether it did.
@@ -1028,6 +1043,33 @@ impl Vm {
         let text = format!("{} is off, without a saved state. vm_start boots it.", self.name);
         lines.push(text.clone());
         self.finish(text).await;
+        Ok(lines)
+    }
+
+    /// Puts the VM back to a checkpoint. It is off for a moment, which nobody may take for its end.
+    pub async fn restore(self: &Arc<Self>, session: &Session, name: &str, progress: &Progress) -> Result<Vec<String>> {
+        let _guard = self.lifecycle.lock().await;
+        self.check_holder(session)?;
+        let power = on(&self.backend, |b| b.power()).await?;
+        // What it has changed is thrown away, so do not wait long for the guest.
+        self.wind_down(&power, Duration::from_secs(20), progress).await;
+        self.state().jobs.clear();
+        progress("Going back to the checkpoint".into());
+        let id = name.to_owned();
+        let notes = on(&self.backend, move |b| {
+            b.libvirt().context("checkpoints need backend = \"libvirt\"")?.checkpoint_restore(&id)
+        })
+        .await?;
+        if self.state().ours.is_some() {
+            // It is a new process with another number.
+            let run = on(&self.backend, |b| b.run_id()).await.ok().flatten();
+            self.state().ours = Some(run.unwrap_or_default());
+        }
+        self.remember();
+        let mut lines = vec![format!("{} is back at the checkpoint {name}.", self.name)];
+        lines.extend(notes);
+        lines.extend(self.wait_until_usable(true, progress).await?);
+        self.state().last_used = Instant::now();
         Ok(lines)
     }
 

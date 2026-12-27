@@ -64,7 +64,13 @@ async fn run_job(cx: &Context, vm: &Arc<Vm>, script: Script, title: &str, limit:
         state.jobs.insert(number, job);
         number
     };
-    follow(cx, vm, number, &remote, limit).await
+    let reply = follow(cx, vm, number, &remote, limit).await;
+    // It has ended and all of its output is in the answer, so nobody will ask for it.
+    let jobs = &mut vm.state().jobs;
+    if jobs.get(&number).is_some_and(|job| job.finished) {
+        jobs.remove(&number);
+    }
+    reply
 }
 
 /// Waits for a job, tells about it now and then, and returns what is new.
@@ -122,6 +128,7 @@ pub fn remote_job(vm: &Vm, number: u32) -> Result<Remote> {
     let known: Vec<String> = state.jobs.keys().map(u32::to_string).collect();
     match state.jobs.get(&number) {
         Some(job) => Ok(job.remote.clone()),
+        None if known.is_empty() => bail!("there is no job {number}, and no other one"),
         None => bail!("there is no job {number}. Known jobs: {}", known.join(", ")),
     }
 }
@@ -153,6 +160,14 @@ pub async fn job(cx: &Context, args: JobArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
     let action = args.action.unwrap_or(if args.number.is_some() { JobAction::Output } else { JobAction::List });
     if let JobAction::List = action {
+        let open: Vec<(u32, Remote)> =
+            vm.state().jobs.iter().filter(|(_, j)| !j.finished).map(|(n, j)| (*n, j.remote.clone())).collect();
+        for (number, remote) in open {
+            let ended = vm.guest.job_state(&remote, Duration::ZERO).await.is_ok_and(|now| !now.running);
+            if let Some(job) = vm.state().jobs.get_mut(&number) {
+                job.finished = ended;
+            }
+        }
         let state = vm.state();
         let lines = state.jobs.iter().map(|(number, job)| {
             let what = if job.finished { "ended" } else { "running" };
@@ -289,8 +304,11 @@ pub async fn software(cx: &Context, args: SoftwareArgs) -> Result<Reply> {
     let quiet = "--accept-source-agreements --disable-interactivity";
     let each = |verb: &str, options: &str| {
         let ids: Vec<String> = package.split_whitespace().map(ps_quote).collect();
+        let winget = format!("winget {verb} --exact --id $id {options} {quiet}");
+        // winget does not let an administrator install what is meant for one user. For everybody it does.
         format!(
-            "$failed = 0\nforeach ($id in @({})) {{\n  \"== $id\"\n  winget {verb} --exact --id $id {options} {quiet}\n  \
+            "$failed = 0\nforeach ($id in @({})) {{\n  \"== $id\"\n  {winget}\n  \
+             if ($LASTEXITCODE -eq {FOR_ONE_USER}) {{ {winget} --scope machine }}\n  \
              if ($LASTEXITCODE -ne 0) {{ $failed = $LASTEXITCODE }}\n}}\n$global:LASTEXITCODE = $failed",
             ids.join(", ")
         )
@@ -311,8 +329,17 @@ pub async fn software(cx: &Context, args: SoftwareArgs) -> Result<Reply> {
             *text = without_progress_bars(text);
         }
     }
+    if reply.failed && args.action == SoftwareAction::Install {
+        reply = reply.and_text(
+            "Next: some programs can only be installed without administrator rights: \
+             run with as=user and `winget install --exact --id ID --silent --accept-package-agreements`",
+        );
+    }
     Ok(reply)
 }
+
+/// APPINSTALLER_CLI_ERROR_INSTALLER_PROHIBITS_ELEVATION and its like, as winget exits with it.
+const FOR_ONE_USER: i32 = -1978335107;
 
 /// winget draws its progress with block characters and spinners, one line per step.
 fn without_progress_bars(text: &str) -> String {
