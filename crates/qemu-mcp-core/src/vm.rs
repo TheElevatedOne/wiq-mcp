@@ -1144,6 +1144,8 @@ impl Vm {
             eprintln!("{}: the number of this run is not known yet: {e:#}", self.name);
         }
         lines.extend(notes.with_context(|| format!("{} did not go back to the checkpoint {name}", self.name))?);
+        // If the VM was off with a saved state, that state belongs to a disk that is gone now.
+        self.drop_outdated_state().await;
         drop(closing);
         lines.extend(self.wait_until_usable(true, progress).await?);
         self.state().last_used = Instant::now();
