@@ -156,6 +156,10 @@ pub struct ByteSender {
 }
 
 impl ByteSender {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     pub fn send(&self, bytes: &[u8]) -> Result<(), Fault> {
         for part in bytes.chunks(MAX_PAYLOAD / 4) {
             if self.cancelled.load(Ordering::Acquire) {

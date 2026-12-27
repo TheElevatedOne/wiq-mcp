@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use qemu_mcp_proto::{Op, StateLine};
 
 use crate::guest::helper::Event;
@@ -48,7 +48,7 @@ pub async fn take(vm: &Vm, name: &str, folders: Vec<String>, registry: Vec<Strin
 
 fn lines(path: &Path) -> Result<impl Iterator<Item = StateLine>> {
     let file = std::fs::File::open(path).with_context(|| format!("there is no point {}", path.display()))?;
-    let reader = BufReader::new(GzDecoder::new(BufReader::new(file)));
+    let reader = BufReader::new(MultiGzDecoder::new(BufReader::new(file)));
     Ok(reader.lines().map_while(Result::ok).filter_map(|l| serde_json::from_str(&l).ok()))
 }
 

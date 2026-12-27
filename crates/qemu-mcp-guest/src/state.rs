@@ -1,7 +1,8 @@
 //! A record of files and registry, for comparing two moments.
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use flate2::{Compression, write::GzEncoder};
 use qemu_mcp_proto::StateLine;
@@ -17,23 +18,85 @@ use crate::session::{Answer, ByteSender, Call, fault, value};
 
 /// Values longer than this are shortened, with a checksum of all of it.
 const LONG: usize = 300;
+/// So many bytes of text make one gzip member. The members follow each other in any order.
+const BLOCK: usize = 1 << 20;
+/// Keys down to this depth hand their subkeys to the other threads.
+const SHARED_DEPTH: usize = 6;
 
-struct ToHost(ByteSender);
+/// What still has to be read.
+enum Task {
+    Folder(PathBuf),
+    Key {
+        /// Opening a key by its whole path takes much longer.
+        parent: Arc<Key>,
+        name: String,
+        path: String,
+        depth: usize,
+    },
+}
 
-impl Write for ToHost {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.send(bytes).map_err(|f| io::Error::other(f.message))?;
-        Ok(bytes.len())
+#[derive(Default)]
+struct Waiting {
+    tasks: Vec<Task>,
+    /// Threads that have a task and may add others.
+    busy: usize,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    fn add(&self, tasks: impl IntoIterator<Item = Task>) {
+        self.lock().tasks.extend(tasks);
+        self.changed.notify_all();
+    }
+
+    /// Nothing when all is read.
+    fn next(&self) -> Option<(Task, Turn<'_>)> {
+        let mut waiting = self.lock();
+        loop {
+            if waiting.stopped {
+                return None;
+            }
+            if let Some(task) = waiting.tasks.pop() {
+                waiting.busy += 1;
+                return Some((task, Turn { queue: self, read: false }));
+            }
+            if waiting.busy == 0 {
+                return None;
+            }
+            waiting = self.changed.wait(waiting).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// A thread is busy with a task. If it does not get to the end, the others stop as well.
+struct Turn<'a> {
+    queue: &'a Queue,
+    read: bool,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.queue.lock();
+        waiting.busy -= 1;
+        waiting.stopped |= !self.read;
+        self.queue.changed.notify_all();
     }
 }
 
 struct Recorder<'a> {
-    call: &'a Call,
-    out: GzEncoder<BufWriter<ToHost>>,
+    queue: &'a Queue,
+    host: &'a Mutex<ByteSender>,
+    text: Vec<u8>,
     count: u64,
     /// For the values of the registry, of which there are a million.
     name: Vec<u16>,
@@ -42,75 +105,117 @@ struct Recorder<'a> {
 
 impl Recorder<'_> {
     fn line(&mut self, line: &StateLine) -> io::Result<()> {
-        if self.call.is_cancelled() {
-            return Err(io::Error::other("cancelled"));
-        }
         self.count += 1;
-        serde_json::to_writer(&mut self.out, line)?;
-        self.out.write_all(b"\n")
+        serde_json::to_writer(&mut self.text, line)?;
+        self.text.push(b'\n');
+        if self.text.len() < BLOCK { Ok(()) } else { self.send() }
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        let mut packed = GzEncoder::new(Vec::with_capacity(BLOCK / 8), Compression::fast());
+        packed.write_all(&self.text)?;
+        self.text.clear();
+        // Held until all of the member is out: another one may not come in between.
+        let host = self.host.lock().unwrap_or_else(PoisonError::into_inner);
+        host.send(&packed.finish()?).map_err(|f| io::Error::other(f.message))
+    }
+
+    fn work(mut self, cancelled: &ByteSender) -> io::Result<u64> {
+        while let Some((task, mut turn)) = self.queue.next() {
+            if cancelled.is_cancelled() {
+                return Err(io::Error::other("cancelled"));
+            }
+            match task {
+                Task::Folder(folder) => files(&mut self, &folder)?,
+                Task::Key { parent, name, path, depth } => keys(&mut self, &parent, &name, &path, depth)?,
+            }
+            turn.read = true;
+        }
+        if !self.text.is_empty() {
+            self.send()?;
+        }
+        Ok(self.count)
     }
 }
 
 pub fn record(call: &Call, folders: &[String], registry: &[String]) -> Answer {
-    let out = BufWriter::with_capacity(256 * 1024, ToHost(call.sender()));
-    let mut recorder = Recorder {
-        call,
-        out: GzEncoder::new(out, Compression::fast()),
-        count: 0,
-        name: vec![0; 16384],
-        data: vec![0; 64 * 1024],
-    };
-    for folder in folders {
-        files(&mut recorder, Path::new(folder)).map_err(fault)?;
-    }
+    let queue = Queue::default();
+    queue.add(folders.iter().map(|folder| Task::Folder(folder.into())));
     for path in registry {
-        let (root, key) = path.split_once('\\').unwrap_or((path, ""));
-        let hive = match root {
+        let (root, name) = path.split_once('\\').unwrap_or((path, ""));
+        let root = match root {
             "HKLM" => HKEY_LOCAL_MACHINE,
             "HKCU" => HKEY_CURRENT_USER,
             _ => return Err(fault(format!("unknown registry root {root}"))),
         };
-        keys(&mut recorder, hive, key, path, 0).map_err(fault)?;
+        queue.add([Task::Key { parent: Arc::new(Key(root)), name: name.into(), path: path.clone(), depth: 0 }]);
     }
-    let count = recorder.count;
-    recorder.out.finish().and_then(|mut out| out.flush()).map_err(fault)?;
-    value(count)
+    let sender = call.sender();
+    let host = Mutex::new(sender.clone());
+    // Half of the processors: the guest has other work to do meanwhile.
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+    let counts: Vec<io::Result<u64>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let recorder = Recorder {
+                    queue: &queue,
+                    host: &host,
+                    text: Vec::with_capacity(BLOCK + 4096),
+                    count: 0,
+                    name: vec![0; 16384],
+                    data: vec![0; 64 * 1024],
+                };
+                let sender = &sender;
+                scope.spawn(move || recorder.work(sender))
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(io::Error::other("a thread broke down")))).collect()
+    });
+    value(counts.into_iter().sum::<io::Result<u64>>().map_err(fault)?)
 }
 
-fn files(recorder: &mut Recorder, root: &Path) -> io::Result<()> {
-    let mut folders: Vec<PathBuf> = vec![root.to_owned()];
-    while let Some(folder) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
-            // Junctions such as "Documents and Settings" would lead in circles.
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_symlink() {
-                continue;
-            }
-            if kind.is_dir() {
-                folders.push(entry.path());
-            } else if let Ok(meta) = entry.metadata() {
-                let path = entry.path().to_string_lossy().into_owned();
-                recorder.line(&StateLine::File(path, meta.len(), modified_ms(&meta)))?;
-            }
+fn files(recorder: &mut Recorder, folder: &Path) -> io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Ok(()) };
+    let mut folders = Vec::new();
+    for entry in entries.flatten() {
+        // Junctions such as "Documents and Settings" would lead in circles.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            folders.push(Task::Folder(entry.path()));
+        } else if let Ok(meta) = entry.metadata() {
+            let path = entry.path().to_string_lossy().into_owned();
+            recorder.line(&StateLine::File(path, meta.len(), modified_ms(&meta)))?;
         }
     }
+    recorder.queue.add(folders);
     Ok(())
 }
 
 struct Key(HKEY);
 
+// SAFETY: a handle of the registry belongs to the process, not to a thread.
+unsafe impl Send for Key {}
+// SAFETY: as above, and Windows lets several threads read through one handle.
+unsafe impl Sync for Key {}
+
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: the key is ours and still open.
-        let _ = unsafe { RegCloseKey(self.0) };
+        // The roots are no handles of ours.
+        if self.0 != HKEY_LOCAL_MACHINE && self.0 != HKEY_CURRENT_USER {
+            // SAFETY: the key is ours and still open.
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
     }
 }
 
-fn keys(recorder: &mut Recorder, parent: HKEY, name: &str, path: &str, depth: u32) -> io::Result<()> {
+fn keys(recorder: &mut Recorder, parent: &Key, name: &str, path: &str, depth: usize) -> io::Result<()> {
     let mut opened = HKEY::default();
     // SAFETY: the pointer belongs to a local variable.
-    let result = unsafe { RegOpenKeyExW(parent, &HSTRING::from(name), None, KEY_READ | KEY_WOW64_64KEY, &mut opened) };
+    let result =
+        unsafe { RegOpenKeyExW(parent.0, &HSTRING::from(name), None, KEY_READ | KEY_WOW64_64KEY, &mut opened) };
     if result != ERROR_SUCCESS {
         return Ok(());
     }
@@ -135,8 +240,16 @@ fn keys(recorder: &mut Recorder, parent: HKEY, name: &str, path: &str, depth: u3
         }
         names.push(String::from_utf16_lossy(&buffer[..length as usize]));
     }
+    if depth < SHARED_DEPTH {
+        let key = Arc::new(key);
+        recorder.queue.add(names.into_iter().map(|name| {
+            let path = format!("{path}\\{name}");
+            Task::Key { parent: key.clone(), name, path, depth: depth + 1 }
+        }));
+        return Ok(());
+    }
     for name in names {
-        keys(recorder, key.0, &name, &format!("{path}\\{name}"), depth + 1)?;
+        keys(recorder, &key, &name, &format!("{path}\\{name}"), depth + 1)?;
     }
     Ok(())
 }
