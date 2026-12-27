@@ -31,13 +31,20 @@ impl Write for ToHost {
     }
 }
 
-struct Recorder {
+struct Recorder<'a> {
+    call: &'a Call,
     out: GzEncoder<BufWriter<ToHost>>,
     count: u64,
+    /// For the values of the registry, of which there are a million.
+    name: Vec<u16>,
+    data: Vec<u8>,
 }
 
-impl Recorder {
+impl Recorder<'_> {
     fn line(&mut self, line: &StateLine) -> io::Result<()> {
+        if self.call.is_cancelled() {
+            return Err(io::Error::other("cancelled"));
+        }
         self.count += 1;
         serde_json::to_writer(&mut self.out, line)?;
         self.out.write_all(b"\n")
@@ -46,7 +53,13 @@ impl Recorder {
 
 pub fn record(call: &Call, folders: &[String], registry: &[String]) -> Answer {
     let out = BufWriter::with_capacity(256 * 1024, ToHost(call.sender()));
-    let mut recorder = Recorder { out: GzEncoder::new(out, Compression::fast()), count: 0 };
+    let mut recorder = Recorder {
+        call,
+        out: GzEncoder::new(out, Compression::fast()),
+        count: 0,
+        name: vec![0; 16384],
+        data: vec![0; 64 * 1024],
+    };
     for folder in folders {
         files(&mut recorder, Path::new(folder)).map_err(fault)?;
     }
@@ -130,35 +143,35 @@ fn keys(recorder: &mut Recorder, parent: HKEY, name: &str, path: &str, depth: u3
 
 /// Returns whether the key has no values.
 fn values(recorder: &mut Recorder, key: &Key, path: &str) -> io::Result<bool> {
-    let mut name = vec![0u16; 16384];
-    let mut data = vec![0u8; 64 * 1024];
     let mut index = 0;
     loop {
-        let mut name_length = name.len() as u32;
-        let mut size = data.len() as u32;
+        let mut name_length = recorder.name.len() as u32;
+        let mut size = recorder.data.len() as u32;
         let mut kind = 0;
         // SAFETY: both buffers have the lengths that are passed.
         let result = unsafe {
             RegEnumValueW(
                 key.0,
                 index,
-                Some(PWSTR(name.as_mut_ptr())),
+                Some(PWSTR(recorder.name.as_mut_ptr())),
                 &mut name_length,
                 None,
                 Some(&mut kind),
-                Some(data.as_mut_ptr()),
+                Some(recorder.data.as_mut_ptr()),
                 Some(&mut size),
             )
         };
         if result == ERROR_MORE_DATA {
-            data.resize((size as usize).max(data.len() * 2), 0);
+            let room = (size as usize).max(recorder.data.len() * 2);
+            recorder.data.resize(room, 0);
             continue;
         }
         if result != ERROR_SUCCESS {
             return Ok(index == 0);
         }
-        let name = String::from_utf16_lossy(&name[..name_length as usize]);
-        recorder.line(&StateLine::Value(path.to_owned(), name, show(kind, &data[..size as usize])))?;
+        let name = String::from_utf16_lossy(&recorder.name[..name_length as usize]);
+        let value = show(kind, &recorder.data[..size as usize]);
+        recorder.line(&StateLine::Value(path.to_owned(), name, value))?;
         index += 1;
     }
 }
