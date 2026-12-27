@@ -89,7 +89,7 @@ pub async fn run(cx: &Context, vm: &Arc<Vm>) -> Result<Reply> {
     if was_in_use {
         lines.push(format!("{} keeps running, because it was in use before.", vm.name));
     } else {
-        lines.extend(vm.save(&cx.progress).await?);
+        lines.extend(vm.save(&cx.session, &cx.progress).await?);
     }
     Ok(Reply::text(lines.join("\n")))
 }

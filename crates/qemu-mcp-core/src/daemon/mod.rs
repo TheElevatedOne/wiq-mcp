@@ -163,15 +163,11 @@ async fn watch_usb(daemon: Arc<Daemon>) {
             if vm.state().usb.is_empty() {
                 continue;
             }
-            match &event {
-                HotplugEvent::Connected(info) => {
-                    let device = Device::from_info(info);
-                    tokio::spawn(async move { vm.usb_arrived(device).await });
-                }
-                HotplugEvent::Disconnected(_) => {
-                    tokio::spawn(async move { vm.usb_left().await });
-                }
-            }
+            let arrived = match &event {
+                HotplugEvent::Connected(info) => Some(Device::from_info(info)),
+                HotplugEvent::Disconnected(_) => None,
+            };
+            tokio::spawn(async move { vm.usb_event(arrived).await });
         }
     }
 }

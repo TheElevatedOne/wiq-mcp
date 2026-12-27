@@ -164,7 +164,9 @@ tools! {
 
 /// Calls that go on when the session that made them is gone.
 pub fn survives_its_caller(tool: &str) -> bool {
-    matches!(tool, "vm_start" | "vm_save" | "vm_checkpoint" | "vm_power" | "guest_reboot" | "setup")
+    // A usb or capture call that is cut off half-way leaves something in the VM that nobody
+    // knows about.
+    matches!(tool, "vm_start" | "vm_save" | "vm_checkpoint" | "vm_power" | "guest_reboot" | "setup" | "usb" | "capture")
 }
 
 fn schema<T: JsonSchema>() -> Value {
@@ -196,6 +198,7 @@ pub async fn call(cx: &Context, name: &str, args: Value) -> Reply {
     // The log of the run ends with vm_save, so take it before.
     let vm = cx.daemon.vm(vm_name.as_deref()).ok();
     let log = vm.as_ref().and_then(|vm| vm.log());
+    let _using = vm.as_ref().map(|vm| vm.using(&cx.session));
     let mut reply = match dispatch(cx, name, args.clone()).await {
         Ok(reply) => reply,
         Err(error) => Reply::failure(&error),

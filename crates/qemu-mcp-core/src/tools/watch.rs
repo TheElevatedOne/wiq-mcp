@@ -61,6 +61,7 @@ pub async fn usb(cx: &Context, args: UsbArgs) -> Result<Reply> {
         UsbAction::Attach => {
             let vm = cx.vm(&args.vm)?;
             let Some(device) = &args.device else { bail!("name the device") };
+            let _turn = vm.hardware().await?;
             let attachment = vm.usb_attach(device).await?;
             vm.remember();
             let follow = if vm.config.usb.follow_id_changes {
@@ -76,6 +77,7 @@ pub async fn usb(cx: &Context, args: UsbArgs) -> Result<Reply> {
         }
         UsbAction::Detach => {
             let vm = cx.vm(&args.vm)?;
+            let _turn = vm.hardware().await?;
             let lines = vm.usb_detach(args.device.as_deref()).await?;
             vm.remember();
             if lines.is_empty() {

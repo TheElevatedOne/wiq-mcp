@@ -122,15 +122,10 @@ pub struct SaveArgs {
 
 pub async fn save(cx: &Context, args: SaveArgs) -> Result<Reply> {
     let vm = cx.any_vm(&args.vm)?;
-    if vm.state().holder.is_some() {
-        vm.check_holder(&cx.session)?;
-    } else if vm.state().ours.is_none() {
-        return Ok(Reply::text(format!("{} is not in use by this program, so there is nothing to save.", vm.name)));
-    }
     if args.leave_running {
+        vm.check_holder(&cx.session)?;
         let ours = vm.state().ours.is_some();
         vm.release();
-        vm.remember();
         if !ours {
             return Ok(Reply::text(format!(
                 "{} is free and keeps running, because somebody else started it.",
@@ -143,7 +138,7 @@ pub async fn save(cx: &Context, args: SaveArgs) -> Result<Reply> {
             vm.name
         )));
     }
-    Ok(Reply::text(vm.save(&cx.progress).await?.join("\n")))
+    Ok(Reply::text(vm.save(&cx.session, &cx.progress).await?.join("\n")))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -313,17 +308,16 @@ pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
     if vm.state().holder.is_some() || power.is_on() {
         vm.check_holder(&cx.session)?;
     }
-    match args.action {
+    let starts = vm.starts();
+    let lines = match args.action {
         PowerAction::Shutdown => {
             ask_for_foreign(cx, &vm, "Shut down").await?;
-            let _ = vm.usb_detach(None).await;
-            vm.shut_down(&cx.progress).await?;
+            vm.turn_off(&cx.session, false, &cx.progress).await?
         }
         PowerAction::PowerOff => {
             let question = format!("Cut the power of the virtual machine {}? Unsaved work in it is lost.", vm.name);
             cx.consent(&vm, Guarded::PowerOff, question).await?;
-            let _ = vm.usb_detach(None).await;
-            on(&vm.backend, |b| b.power_off()).await?;
+            vm.turn_off(&cx.session, true, &cx.progress).await?
         }
         PowerAction::DiscardSavedState => {
             if power != (Power::Off { saved: true }) {
@@ -334,22 +328,16 @@ pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
                 vm.name
             );
             cx.consent(&vm, Guarded::DiscardSavedState, question).await?;
-            on(&vm.backend, |b| b.discard_saved_state()).await?;
-            return Ok(Reply::text(format!("{} will boot at the next vm_start.", vm.name)));
+            vm.discard_saved_state(&cx.session, starts).await?;
+            vec![format!("{} will boot at the next vm_start.", vm.name)]
         }
-    }
-    vm.guest.disconnect().await;
-    let ours = vm.state().ours.is_some();
-    vm.forget_run();
-    if ours {
-        vm.after_save(&cx.session).await;
-    }
-    Ok(Reply::text(format!("{} is off, without a saved state. vm_start boots it.", vm.name)))
+    };
+    Ok(Reply::text(lines.join("\n")))
 }
 
 /// A VM that this program did not start belongs to the user, with everything open in it.
 async fn ask_for_foreign(cx: &Context, vm: &Vm, what: &str) -> Result<()> {
-    if vm.state().ours.is_some() || !on(&vm.backend, |b| b.power()).await?.is_on() {
+    if vm.is_our_run().await? || !on(&vm.backend, |b| b.power()).await?.is_on() {
         return Ok(());
     }
     let question = format!("{what} the virtual machine {}? It was started by somebody else, not by qemu-mcp.", vm.name);
