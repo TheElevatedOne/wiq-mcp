@@ -316,7 +316,10 @@ impl Vm {
             }
             Some(_) => Err(self.taken(&state)),
             None => Err(match &state.farewell {
-                Some((id, text)) if *id == session.id => hinted(text.clone(), "call vm_start to go on"),
+                Some((id, text)) if *id == session.id => hinted(
+                    format!("this session does not use {} any more. {text}", self.name),
+                    "call vm_start to go on",
+                ),
                 _ => hinted(format!("this session does not use {} yet", self.name), "call vm_start first"),
             }),
         }

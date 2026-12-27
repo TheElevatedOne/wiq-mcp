@@ -60,9 +60,20 @@ impl Libvirt {
     }
 
     pub fn domain(&self) -> Result<Domain> {
-        self.connect()?
-            .lookup_domain_by_name(&self.domain)
-            .map_err(|e| anyhow!("no VM \"{}\" at {}: {}", self.domain, self.uri, e.message()))
+        Ok(self.look_up()?.1)
+    }
+
+    /// The connection and the VM. That libvirt's daemon was restarted shows only when a call
+    /// fails, so this first one is repeated over a new connection.
+    fn look_up(&self) -> Result<(Connect, Domain)> {
+        let mut connection = self.connect()?;
+        let mut found = connection.lookup_domain_by_name(&self.domain);
+        if found.is_err() && !connection.is_alive().unwrap_or(false) {
+            connection = self.connect()?;
+            found = connection.lookup_domain_by_name(&self.domain);
+        }
+        let domain = found.map_err(|e| anyhow!("no VM \"{}\" at {}: {}", self.domain, self.uri, e.message()))?;
+        Ok((connection, domain))
     }
 
     /// Definition of the running VM, or the one for the next boot.
@@ -248,8 +259,7 @@ impl Backend for Libvirt {
     }
 
     fn screenshot(&self) -> Result<RgbImage> {
-        let connection = self.connect()?;
-        let domain = connection.lookup_domain_by_name(&self.domain).map_err(plain)?;
+        let (connection, domain) = self.look_up()?;
         let stream = Stream::new(&connection, 0).map_err(plain)?;
         domain.screenshot(&stream, 0, 0).map_err(plain)?;
         let mut picture = Vec::new();
