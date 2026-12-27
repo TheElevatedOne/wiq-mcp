@@ -1,16 +1,18 @@
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
 use serde_json::Value;
 use virt::connect::Connect;
-use virt::domain::{Domain, DomainState};
+use virt::domain::{Domain, DomainRunningReason, DomainState, DomainStateReason};
 use virt::enumutil::Enum;
 use virt::stream::Stream;
 use virt::sys;
 
-use super::{Backend, ChannelIo, Power, UsbAddress, command_json, unwrap_return};
+use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return};
 use crate::reply::hinted;
 
 pub struct Libvirt {
@@ -166,6 +168,17 @@ impl Libvirt {
         Domain::lookup_snapshot_by_name(&self.domain()?, name, 0).map_err(plain)?.delete(0).map_err(plain)
     }
 
+    /// When the process of the VM began, in ms: libvirt writes this file at that moment.
+    fn began(&self) -> Option<u128> {
+        let folder = match self.uri.split('?').next()? {
+            "qemu:///system" => PathBuf::from("/run/libvirt/qemu"),
+            "qemu:///session" => dirs::runtime_dir()?.join("libvirt/qemu/run"),
+            _ => return None,
+        };
+        let file = std::fs::metadata(folder.join(format!("{}.pid", self.domain))).ok()?;
+        Some(file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis())
+    }
+
     /// How far a save has come: bytes done and in total.
     pub fn save_progress(&self) -> Option<(u64, u64)> {
         let stats = self.domain().ok()?.job_info().ok()?;
@@ -185,12 +198,21 @@ impl Backend for Libvirt {
             Enum::Known(DomainState::Running | DomainState::Blocked) => Power::Running,
             Enum::Known(DomainState::Paused) => Power::Paused,
             Enum::Known(DomainState::Shutoff) => Power::Off { saved: domain.has_managed_save(0).map_err(plain)? },
-            other => Power::Other(format!("{other:?}").to_lowercase()),
+            Enum::Known(DomainState::Shutdown) => Power::Other("shutting down".into()),
+            Enum::Known(DomainState::Crashed) => Power::Other("crashed".into()),
+            Enum::Known(DomainState::PMSuspended) => Power::Other("asleep".into()),
+            other => Power::Other(format!("in the state {other:?}")),
         })
     }
 
+    /// The number alone is not enough: libvirtd counts from 1 again after each restart, and
+    /// on Arch it ends after two minutes without a client.
     fn run_id(&self) -> Result<Option<String>> {
-        Ok(self.domain()?.id().map(|id| id.to_string()))
+        let Some(id) = self.domain()?.id() else { return Ok(None) };
+        Ok(Some(match self.began() {
+            Some(began) => format!("{id}@{began}"),
+            None => id.to_string(),
+        }))
     }
 
     fn memory_bytes(&self) -> Result<Option<u64>> {
@@ -287,6 +309,19 @@ impl Backend for Libvirt {
         self.detach_live(&usb_xml(device))
     }
 
+    fn usb_attached(&self) -> Result<Vec<UsbAddress>> {
+        ours_among(&self.xml(false)?)
+    }
+
+    fn has_booted(&self) -> Result<bool> {
+        // libvirt's fake driver calls every start a boot.
+        if self.uri.starts_with("test:") {
+            return Ok(false);
+        }
+        let (_, reason) = self.domain()?.state().map_err(plain)?;
+        Ok(matches!(reason, Enum::Known(DomainStateReason::Running(Enum::Known(DomainRunningReason::Booted)))))
+    }
+
     fn set_network(&self, on: bool) -> Result<()> {
         let xml = self.xml(false)?;
         let doc = roxmltree::Document::parse(&xml)?;
@@ -335,6 +370,19 @@ impl Backend for Libvirt {
         }
         Ok(Vec::new())
     }
+}
+
+/// The USB devices in a definition that this program has attached.
+fn ours_among(xml: &str) -> Result<Vec<UsbAddress>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let devices = doc.descendants().filter(|n| n.has_tag_name("hostdev")).filter_map(|device| {
+        let alias = device.children().find(|c| c.has_tag_name("alias"))?.attribute("name")?;
+        let address = device.descendants().find(|c| c.has_tag_name("address") && c.has_attribute("device"))?;
+        let number = |key| address.attribute(key)?.parse().ok();
+        let found = UsbAddress { bus: number("bus")?, device: number("device")?, alias: alias.to_owned() };
+        alias.starts_with(USB_ALIAS).then_some(found)
+    });
+    Ok(devices.collect())
 }
 
 fn usb_xml(device: &UsbAddress) -> String {
@@ -411,6 +459,17 @@ mod tests {
         assert!(!vm.domain().unwrap().has_managed_save(0).unwrap());
         assert!(vm.screenshot().unwrap().width() > 0);
         vm.keys(&[125, 19], 50).unwrap();
+    }
+
+    #[test]
+    fn only_devices_of_this_program_are_found() {
+        let mine = UsbAddress { bus: 3, device: 12, alias: format!("{USB_ALIAS}77-0") };
+        // What libvirt makes of an attachment: the place in the VM is an address as well.
+        let shown = usb_xml(&mine).replace("</hostdev>", "<address type='usb' bus='0' port='2'/></hostdev>");
+        let other =
+            "<hostdev type='usb'><source><address bus='1' device='4'/></source><alias name='hostdev0'/></hostdev>";
+        let xml = format!("<domain><devices>{other}{shown}</devices></domain>");
+        assert_eq!(ours_among(&xml).unwrap(), [mine]);
     }
 
     #[test]

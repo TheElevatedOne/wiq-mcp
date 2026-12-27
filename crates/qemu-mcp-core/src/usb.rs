@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use nusb::{DeviceInfo, MaybeFuture};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{UsbAddress, on};
+use crate::backend::{USB_ALIAS, UsbAddress, on};
 use crate::config::UsbPattern;
 use crate::reply::hinted;
 use crate::vm::Vm;
@@ -81,8 +81,7 @@ pub type Watched = Arc<Mutex<HashSet<(u8, u8)>>>;
 fn new_address(device: &Device) -> UsbAddress {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    // libvirt keeps only aliases that start with "ua-".
-    let alias = format!("ua-qemu-mcp-usb-{}-{number}", std::process::id());
+    let alias = format!("{USB_ALIAS}{}-{number}", std::process::id());
     UsbAddress { bus: device.bus, device: device.address, alias }
 }
 
