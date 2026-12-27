@@ -290,12 +290,13 @@ impl Vm {
     pub async fn is_our_run(&self) -> Result<bool> {
         let Some(known) = self.state().ours.clone() else { return Ok(false) };
         let Some(now) = on(&self.backend, |b| b.run_id()).await? else { return Ok(true) };
-        if known.is_empty() {
+        let same = known.is_empty() || same_run(&known, &now);
+        if same && !known.contains('@') && known != now {
+            // Now it is known more exactly.
             self.state().ours = Some(now);
             self.remember();
-            return Ok(true);
         }
-        Ok(same_run(&known, &now))
+        Ok(same)
     }
 
     // ---------------------------------------------------------------- holder
