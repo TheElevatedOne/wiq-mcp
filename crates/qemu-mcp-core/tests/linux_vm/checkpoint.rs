@@ -139,12 +139,11 @@ async fn a_checkpoint_and_a_saved_state_do_not_mix() -> Result<()> {
     timed(&guest, "restore while saved", |v| v.checkpoint_restore("one")).await?;
     let guest = running("bios").await?;
     assert_eq!(marks(&guest).await?, "one\n".repeat(3));
+    // The state from before belongs to disk files that are gone, and would keep the VM from starting.
+    assert!(on(&guest.backend, |b| b.drop_outdated_state()).await?);
+    assert!(!on(&guest.backend, |b| b.drop_outdated_state()).await?);
     on(&guest.backend, |b| b.power_off()).await?;
-    // The state from before belongs to disk files that are gone, and keeps the VM from starting.
-    if on(&guest.backend, |b| b.power()).await? == (Power::Off { saved: true }) {
-        println!("  the old saved state is still there");
-        on(&guest.backend, |b| b.discard_saved_state()).await?;
-    }
+    assert_eq!(on(&guest.backend, |b| b.power()).await?, Power::Off { saved: false });
     let guest = running("bios").await?;
     timed(&guest, "delete", |v| v.checkpoint_delete("one")).await?;
     Ok(())

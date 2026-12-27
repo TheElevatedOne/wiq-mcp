@@ -10,6 +10,7 @@ mod power;
 mod qmp;
 mod screen;
 mod ssh;
+mod usb;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -28,9 +29,13 @@ fn dir() -> PathBuf {
     std::env::var_os("QEMU_MCP_TEST_DIR").map(PathBuf::from).expect("run this with tests/linux-vm/vm.sh test")
 }
 
-/// A VM of the test config, whatever state it is in.
+/// A VM of the test configs, whatever state it is in.
 fn guest(name: &str) -> Result<Arc<Guest>> {
-    let (name, config) = Config::load()?.pick(Some(name))?;
+    let config = match std::fs::read_to_string(dir().join(format!("{name}.toml"))) {
+        Ok(text) => Config::parse(&text)?,
+        Err(_) => Config::load()?,
+    };
+    let (name, config) = config.pick(Some(name))?;
     Ok(Arc::new(Guest::new(backend::open(&name, &config)?, config)))
 }
 
