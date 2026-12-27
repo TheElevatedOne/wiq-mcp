@@ -41,6 +41,10 @@ const LAST_CALLS: Duration = Duration::from_secs(30 * 60);
 const SETTLE: Duration = Duration::from_secs(90);
 /// For one capture, when the VM is about to be saved.
 const STOP_CAPTURE: Duration = Duration::from_secs(300);
+/// The hypervisor answers a question at once, unless it hangs.
+const ANSWER: Duration = Duration::from_secs(30);
+/// Reading or writing the memory of a large VM on a slow disk.
+const WORK: Duration = Duration::from_secs(60 * 60);
 
 /// Reports what is going on during a long call.
 pub type Progress = Arc<dyn Fn(String) + Send + Sync>;
@@ -217,6 +221,26 @@ impl Vm {
         vm
     }
 
+    /// For questions and small changes. Nothing may wait for ever for libvirt or QEMU.
+    pub async fn ask<T: Send + 'static>(
+        &self,
+        question: impl FnOnce(&dyn Backend) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        timeout(ANSWER, on(&self.backend, question)).await.unwrap_or_else(|_| {
+            Err(hinted(
+                "the hypervisor does not answer",
+                "report it to the user: libvirt or QEMU hangs. A VM runs on without libvirt",
+            ))
+        })
+    }
+
+    async fn work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&dyn Backend) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        within(WORK, on(&self.backend, work)).await
+    }
+
     pub fn state(&self) -> MutexGuard<'_, VmState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -305,7 +329,7 @@ impl Vm {
     /// and been started again by the user while nobody looked.
     pub async fn is_our_run(&self) -> Result<bool> {
         let Some(known) = self.state().ours.clone() else { return Ok(false) };
-        let Some(now) = on(&self.backend, |b| b.run_id()).await? else { return Ok(true) };
+        let Some(now) = self.ask(|b| b.run_id()).await? else { return Ok(true) };
         let same = known.is_empty() || same_run(&known, &now);
         if same && !known.contains('@') && known != now {
             // Now it is known more exactly.
@@ -535,7 +559,7 @@ impl Vm {
         let mut lines = Vec::new();
         let begin = Instant::now();
         let resumed = loop {
-            let power = on(&self.backend, |b| b.power()).await?;
+            let power = self.ask(|b| b.power()).await?;
             let off = matches!(power, Power::Off { .. });
             if self.state().ours.is_some() && (off || !self.is_our_run().await?) {
                 lines.push(format!("The last run of {} had ended without this program.", self.name));
@@ -560,7 +584,7 @@ impl Vm {
                     ));
                     break true;
                 }
-                Power::Paused => on(&self.backend, |b| b.pause(false)).await.err(),
+                Power::Paused => self.ask(|b| b.pause(false)).await.err(),
                 Power::Other(_) => None,
             };
             if begin.elapsed() > SETTLE {
@@ -631,7 +655,7 @@ impl Vm {
         }
         self.remember();
         let mut lines = Vec::new();
-        if let Err(e) = on(&self.backend, |b| b.start()).await {
+        if let Err(e) = self.work(|b| b.start()).await {
             lines.push(self.after_failed_start(saved, e).await?);
         }
         drop(room);
@@ -639,7 +663,7 @@ impl Vm {
         if let Err(e) = self.is_our_run().await {
             eprintln!("{}: the number of this run is not known yet: {e:#}", self.name);
         }
-        let booted = on(&self.backend, |b| b.has_booted()).await.unwrap_or(false);
+        let booted = self.ask(|b| b.has_booted()).await.unwrap_or(false);
         lines.push(match (saved, booted) {
             (true, false) => format!("{} continues from its saved state.", self.name),
             (true, true) => format!(
@@ -663,7 +687,7 @@ impl Vm {
     /// A start can fail and the VM run nevertheless, for example if libvirtd was restarted
     /// meanwhile. Returns a line about it, or the reason why the VM does not run.
     async fn after_failed_start(&self, saved: bool, error: anyhow::Error) -> Result<String> {
-        let power = match on(&self.backend, |b| b.power()).await {
+        let power = match self.ask(|b| b.power()).await {
             Ok(power) => power,
             // It stays ours until somebody can say what became of it.
             Err(_) => return Err(error.context(format!("{} may not have started", self.name))),
@@ -700,7 +724,7 @@ impl Vm {
     }
 
     async fn check_ram(&self) -> Result<()> {
-        let Some(needed) = on(&self.backend, |b| b.memory_bytes()).await? else { return Ok(()) };
+        let Some(needed) = self.ask(|b| b.memory_bytes()).await? else { return Ok(()) };
         let free = available_ram().unwrap_or(u64::MAX);
         let reserve = (self.global.defaults.min_free_ram_gb * (1u64 << 30) as f64) as u64;
         if free < needed.saturating_add(reserve) {
@@ -734,13 +758,13 @@ impl Vm {
             }
             let ready = match channel {
                 // Nobody inside answers, so the first picture has to do.
-                Channel::None => on(&self.backend, |b| b.screenshot()).await.is_ok_and(|p| !is_blank(&p)),
+                Channel::None => self.ask(|b| b.screenshot()).await.is_ok_and(|p| !is_blank(&p)),
                 _ => timeout(Duration::from_secs(60), self.guest.ready()).await.unwrap_or(false),
             };
             if ready || Instant::now() > deadline {
                 break ready;
             }
-            if let Ok(power @ Power::Off { .. }) = on(&self.backend, |b| b.power()).await {
+            if let Ok(power @ Power::Off { .. }) = self.ask(|b| b.power()).await {
                 bail!("{} went off again while it was starting. It is {power} now", self.name);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -774,7 +798,7 @@ impl Vm {
 
     /// Whether the running VM has the device through which the helper talks. Yes in doubt.
     async fn has_helper_port(&self) -> bool {
-        let ports = on(&self.backend, |b| b.libvirt().map(|l| l.channels(false)).transpose()).await;
+        let ports = self.ask(|b| b.libvirt().map(|l| l.channels(false)).transpose()).await;
         !matches!(ports, Ok(Some(ports)) if ports.iter().all(|p| p != qemu_mcp_proto::PORT_NAME))
     }
 
@@ -859,7 +883,7 @@ impl Vm {
     /// With `lifecycle` held.
     async fn end(self: &Arc<Self>, progress: &Progress) -> Result<Vec<String>> {
         let _closing = self.close();
-        let power = on(&self.backend, |b| b.power()).await.with_context(|| format!("{} was not saved", self.name))?;
+        let power = self.ask(|b| b.power()).await.with_context(|| format!("{} was not saved", self.name))?;
         let off = matches!(power, Power::Off { .. });
         let ours = !off && self.is_our_run().await.with_context(|| format!("{} was not saved", self.name))?;
         let mut lines = self.wind_down(&power, STOP_CAPTURE, progress).await;
@@ -892,7 +916,7 @@ impl Vm {
                 Ok(lines)
             }
             Err(e) => {
-                let still_runs = !matches!(on(&self.backend, |b| b.power()).await, Ok(Power::Off { .. }));
+                let still_runs = !matches!(self.ask(|b| b.power()).await, Ok(Power::Off { .. }));
                 if still_runs {
                     self.drop_outdated_state().await;
                     self.state().save_failed = Some((Instant::now(), format!("{e:#}")));
@@ -907,7 +931,7 @@ impl Vm {
     /// A VM that runs has changed its disk since the moment for which a saved state was written.
     /// If the hypervisor was interrupted and has left one, using it later would destroy the disk.
     async fn drop_outdated_state(&self) {
-        match on(&self.backend, |b| b.drop_outdated_state()).await {
+        match self.ask(|b| b.drop_outdated_state()).await {
             Ok(false) => {}
             Ok(true) => eprintln!("{}: deleted a saved state from before the present run", self.name),
             Err(e) => eprintln!("{}: cannot tell whether there is an outdated saved state: {e:#}", self.name),
@@ -987,7 +1011,7 @@ impl Vm {
         let captures = std::mem::take(&mut self.state().captures);
         if !captures.is_empty() && *power == Power::Paused {
             // A frozen guest cannot end a recording.
-            let _ = on(&self.backend, |b| b.pause(false)).await;
+            let _ = self.ask(|b| b.pause(false)).await;
         }
         for (name, capture) in captures {
             progress(format!("Stopping the capture {name}"));
@@ -1020,10 +1044,12 @@ impl Vm {
     async fn take_out_the_rest(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for _ in 0..3 {
-            let left = on(&self.backend, |b| b.usb_attached()).await.unwrap_or_default();
+            let left = self.ask(|b| b.usb_attached()).await.unwrap_or_default();
             for device in left {
                 let place = format!("USB device {}-{}", device.bus, device.device);
-                if on(&self.backend, move |b| b.usb_detach(&device)).await.is_ok() {
+                let alias = device.alias.clone();
+                if self.ask(move |b| b.usb_detach(&device)).await.is_ok() {
+                    self.state().usb.retain(|a| a.address.as_ref().is_none_or(|address| address.alias != alias));
                     lines.push(format!("{place} was still in the VM and is out now"));
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1035,20 +1061,20 @@ impl Vm {
     async fn save_state(&self, was_paused: bool, progress: &Progress) -> Result<()> {
         // A saved state looks for the devices in it when it continues, by their number on the
         // bus. By then the number can belong to another device, or to none.
-        let left = on(&self.backend, |b| b.usb_attached()).await?;
+        let left = self.ask(|b| b.usb_attached()).await?;
         if let Some(device) = left.first() {
             bail!("USB device {}-{} cannot be taken out of the VM", device.bus, device.device);
         }
         let result = self.save_with_progress(progress).await;
         // Look at the VM and not only at the answer: the connection can break during a save.
-        match (on(&self.backend, |b| b.power()).await, result) {
+        match (self.ask(|b| b.power()).await, result) {
             (Ok(Power::Off { saved: true }), _) => Ok(()),
             (Ok(Power::Off { saved: false }), Ok(())) => bail!("it is off, but there is no saved state"),
             (Ok(Power::Off { saved: false }), Err(e)) => Err(e.context("it is off without a saved state")),
             (Ok(_), Ok(())) if !self.is_our_run().await.unwrap_or(true) => Ok(()),
             (Ok(power), Ok(())) => bail!("the save reported success, but the VM is still {power}"),
             (Ok(Power::Paused), Err(e)) if !was_paused => {
-                let _ = on(&self.backend, |b| b.pause(false)).await;
+                let _ = self.ask(|b| b.pause(false)).await;
                 Err(e)
             }
             (_, result) => result,
@@ -1056,14 +1082,14 @@ impl Vm {
     }
 
     async fn save_with_progress(&self, progress: &Progress) -> Result<()> {
-        let saving = on(&self.backend, |b| b.save());
+        let saving = self.work(|b| b.save());
         tokio::pin!(saving);
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
                 result = &mut saving => return result,
                 _ = tick.tick() => {
-                    let done = on(&self.backend, |b| Ok(b.libvirt().and_then(|l| l.save_progress()))).await;
+                    let done = self.ask(|b| Ok(b.libvirt().and_then(|l| l.save_progress()))).await;
                     progress(match done {
                         Ok(Some((done, total))) => format!("Saving {}: {} of {}", self.name, human_size(done), human_size(total)),
                         _ => format!("Saving {}", self.name),
@@ -1074,14 +1100,14 @@ impl Vm {
     }
 
     async fn shut_down(&self, progress: &Progress) -> Result<()> {
-        if matches!(on(&self.backend, |b| b.power()).await, Ok(Power::Paused)) {
+        if matches!(self.ask(|b| b.power()).await, Ok(Power::Paused)) {
             // A frozen guest does not hear the request.
-            on(&self.backend, |b| b.pause(false)).await?;
+            self.ask(|b| b.pause(false)).await?;
         }
-        on(&self.backend, |b| b.shutdown()).await?;
+        self.ask(|b| b.shutdown()).await?;
         progress(format!("Shutting {} down", self.name));
         for _ in 0..180 {
-            if matches!(on(&self.backend, |b| b.power()).await, Ok(Power::Off { .. })) {
+            if matches!(self.ask(|b| b.power()).await, Ok(Power::Off { .. })) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1099,7 +1125,7 @@ impl Vm {
         let _guard = self.lifecycle.lock().await;
         self.check_free(session)?;
         let _closing = self.close();
-        let power = on(&self.backend, |b| b.power()).await?;
+        let power = self.ask(|b| b.power()).await?;
         if let Power::Off { .. } = power {
             return Ok(vec![format!("{} is {power} already.", self.name)]);
         }
@@ -1107,7 +1133,7 @@ impl Vm {
         let limit = if cut { Duration::from_secs(20) } else { STOP_CAPTURE };
         let mut lines = self.wind_down(&power, limit, progress).await;
         if cut {
-            on(&self.backend, |b| b.power_off()).await?;
+            self.ask(|b| b.power_off()).await?;
         } else {
             self.shut_down(progress).await?;
         }
@@ -1122,7 +1148,7 @@ impl Vm {
         let _guard = self.lifecycle.lock().await;
         self.check_holder(session)?;
         let closing = self.close();
-        let power = on(&self.backend, |b| b.power()).await?;
+        let power = self.ask(|b| b.power()).await?;
         let mut lines = vec![format!("{} is back at the checkpoint {name}.", self.name)];
         // What it has changed is thrown away, so do not wait long for the guest.
         lines.extend(self.wind_down(&power, Duration::from_secs(20), progress).await);
@@ -1136,10 +1162,9 @@ impl Vm {
         self.remember();
         progress("Going back to the checkpoint".into());
         let id = name.to_owned();
-        let notes = on(&self.backend, move |b| {
-            b.libvirt().context("checkpoints need backend = \"libvirt\"")?.checkpoint_restore(&id)
-        })
-        .await;
+        let notes = self
+            .work(move |b| b.libvirt().context("checkpoints need backend = \"libvirt\"")?.checkpoint_restore(&id))
+            .await;
         if let Err(e) = self.is_our_run().await {
             eprintln!("{}: the number of this run is not known yet: {e:#}", self.name);
         }
@@ -1160,11 +1185,11 @@ impl Vm {
     pub async fn discard_saved_state(&self, session: &Session, starts: u64) -> Result<()> {
         let _guard = self.lifecycle.lock().await;
         self.check_free(session)?;
-        let power = on(&self.backend, |b| b.power()).await?;
+        let power = self.ask(|b| b.power()).await?;
         if power != (Power::Off { saved: true }) || self.starts() != starts {
             bail!("{} has been used since the question was asked, so nothing was deleted. It is {power}", self.name);
         }
-        on(&self.backend, |b| b.discard_saved_state()).await
+        self.ask(|b| b.discard_saved_state()).await
     }
 
     // ---------------------------------------------------------------- USB
@@ -1209,7 +1234,7 @@ impl Vm {
         if self.has_running_call() {
             return;
         }
-        let power = on(&self.backend, |b| b.power()).await;
+        let power = self.ask(|b| b.power()).await;
         let paused = matches!(power, Ok(Power::Paused));
         match power {
             Ok(power @ Power::Off { .. }) => return self.clean_up(&power).await,
@@ -1227,7 +1252,7 @@ impl Vm {
             self.look_at_jobs().await;
         }
         let Some(reason) = self.why_save(paused) else { return };
-        if ours && on(&self.backend, |b| Ok(b.has_viewer())).await.unwrap_or(false) {
+        if ours && self.ask(|b| Ok(b.has_viewer())).await.unwrap_or(false) {
             // The user is watching. Start counting anew.
             self.state().last_used = Instant::now();
             return;
@@ -1796,11 +1821,16 @@ mod tests {
         let error = vm.save(&session("a", true), &quiet()).await.unwrap_err().to_string();
         assert!(error.contains("USB device 9-99 cannot be taken out"), "{error}");
         assert!(fake.state().on && !fake.calls().contains(&"save".to_owned()));
-        // The next attempt finds it, although the list of this process is empty.
+        assert_eq!(vm.usb_detach(None).await.unwrap(), ["0001:0002 pad: could not be detached: device is busy"]);
+        assert_eq!(vm.state().usb.len(), 1);
+        // The next attempt finds it, even if this process does not know that it is there.
         fake.repair("usb_detach");
-        assert!(vm.state().usb.is_empty());
-        let lines = vm.save(&session("a", true), &quiet()).await.unwrap().join(" ");
-        assert!(lines.contains("9-99 was still in the VM") && fake.state().usb.is_empty(), "{lines}");
+        vm.state().usb.clear();
+        fake.fail("save", "no space left");
+        let error = vm.save(&session("a", true), &quiet()).await.unwrap_err().to_string();
+        assert!(error.contains("9-99 was still in the VM") && fake.state().usb.is_empty(), "{error}");
+        fake.repair("save");
+        vm.save(&session("a", true), &quiet()).await.unwrap();
         assert!(fake.state().saved);
     }
 

@@ -20,6 +20,7 @@ pub struct StatusArgs {
 
 pub async fn status(cx: &Context, args: StatusArgs) -> Result<Reply> {
     let mut text = format!("RAM available on the host: {}\n", human_size(available_ram().unwrap_or(0)));
+    let only_one = args.vm.is_some();
     let names = match args.vm {
         Some(name) => vec![name],
         None => {
@@ -40,21 +41,24 @@ pub async fn status(cx: &Context, args: StatusArgs) -> Result<Reply> {
         bail!("the config has no VM yet: {}", crate::config::Config::path().display());
     }
     for name in names {
-        let vm = cx.daemon.vm(Some(&name))?;
-        text += &match describe(cx, &vm).await {
-            Ok(text) => text,
-            Err(e) => format!("\n{name}: {e:#}\n"),
-        };
+        match cx.daemon.vm(Some(&name)) {
+            Ok(vm) => text += &describe(cx, &vm).await,
+            Err(e) if only_one => return Err(e),
+            Err(e) => text += &format!("\n{name}: {e:#}\n"),
+        }
     }
     Ok(Reply::text(text))
 }
 
-async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
-    let power = on(&vm.backend, |b| b.power()).await?;
-    let mut text = format!("\n{}: {power}", vm.name);
-    if let Some(bytes) = on(&vm.backend, |b| b.memory_bytes()).await? {
-        text += &format!(", {} RAM", human_size(bytes));
-    }
+async fn describe(cx: &Context, vm: &Vm) -> String {
+    // Without an answer from the hypervisor it still matters who uses the VM.
+    let (mut text, is_on) = match vm.ask(|b| Ok((b.power()?, b.memory_bytes()?))).await {
+        Ok((power, bytes)) => {
+            let memory = bytes.map(|b| format!(", {} RAM", human_size(b))).unwrap_or_default();
+            (format!("\n{}: {power}{memory}", vm.name), power.is_on())
+        }
+        Err(e) => (format!("\n{}: {e:#}", vm.name), vm.in_use()),
+    };
     if vm.is_starting_or_saving() {
         text += ", being started or saved right now";
     }
@@ -69,11 +73,11 @@ async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
             let minutes = (chrono::Utc::now().timestamp() - holder.since) / 60;
             text += &format!("  used by {who} for {minutes} min: {}\n", holder.purpose);
         }
-        None if power.is_on() && state.ours.is_none() => text += "  nobody here uses it; somebody else started it\n",
+        None if is_on && state.ours.is_none() => text += "  nobody here uses it; somebody else started it\n",
         None => text += "  free\n",
     }
-    if !power.is_on() {
-        return Ok(text);
+    if !is_on {
+        return text;
     }
     if let Some((at, error)) = &state.save_failed {
         text += &format!("  the last save failed {} min ago: {error}\n", at.elapsed().as_secs() / 60);
@@ -101,7 +105,7 @@ async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
     if let Some(log) = &state.log {
         text += &format!("  log of this run: {}\n", log.dir.display());
     }
-    Ok(text)
+    text
 }
 
 #[derive(Deserialize, JsonSchema)]
