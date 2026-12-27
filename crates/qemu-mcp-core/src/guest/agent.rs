@@ -2,7 +2,7 @@
 //! network, but programs it starts are invisible to the signed-in user.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use super::Output;
 use crate::backend::{Backend, on};
 
-const CHUNK: usize = 512 * 1024;
+const READ_AT_ONCE: u64 = 512 * 1024;
+const WRITE_AT_ONCE: usize = 64 * 1024;
+/// Of the output of a command this much is kept.
+const MOST_OUTPUT: u64 = 64 << 20;
 
 #[derive(Clone)]
 pub struct Agent(pub Arc<dyn Backend>);
@@ -31,15 +34,46 @@ impl Agent {
         self.call("guest-set-time", json!({ "time": now })).await.map(drop)
     }
 
-    /// Runs a program and waits for its end. Output only arrives when it has ended.
-    pub async fn exec(&self, program: &str, args: &[String], timeout: Option<Duration>) -> Result<Output> {
+    /// Runs a program that says little, and waits for its end.
+    pub async fn exec(&self, program: &str, args: &[String]) -> Result<Output> {
+        let pid = self.spawn(program, args, true).await?;
+        self.wait(pid).await
+    }
+
+    /// Runs a program that writes its output to `file`, and waits for its end. The agent could
+    /// collect the output itself, but libvirt has no room for an answer of more than 3 MB, and
+    /// after one of 10 MB it does not talk to the agent again until the VM is started anew.
+    ///
+    /// If nobody waits any more, the program and what it has started are ended. On Linux it has
+    /// to lead a process group for that. `litter` is deleted afterwards.
+    pub async fn run(&self, program: &str, args: &[String], file: &str, litter: &str, windows: bool) -> Result<Output> {
+        let mut leash = Leash { agent: self.clone(), windows, running: None, litter: litter.to_owned() };
+        let pid = self.spawn(program, args, false).await?;
+        leash.running = Some(pid);
+        let ended = self.wait(pid).await?;
+        leash.running = None;
+        let mut bytes = Vec::new();
+        let keep = |part: &[u8]| {
+            bytes.extend_from_slice(part);
+            Ok(())
+        };
+        self.read(file, Some(MOST_OUTPUT), keep).await?;
+        if bytes.len() as u64 == MOST_OUTPUT {
+            bytes.extend_from_slice(b"\n[the rest of the output was left out]\n");
+        }
+        Ok(Output { code: ended.code, bytes })
+    }
+
+    async fn spawn(&self, program: &str, args: &[String], capture: bool) -> Result<i64> {
         let started = self
-            .call("guest-exec", json!({ "path": program, "arg": args, "capture-output": true }))
+            .call("guest-exec", json!({ "path": program, "arg": args, "capture-output": capture }))
             .await
             .with_context(|| format!("could not start {program}"))?;
-        let pid = started["pid"].as_i64().context("the guest agent returned no process")?;
-        let begin = Instant::now();
-        let mut pause = Duration::from_millis(100);
+        started["pid"].as_i64().context("the guest agent returned no process")
+    }
+
+    async fn wait(&self, pid: i64) -> Result<Output> {
+        let mut pause = Duration::from_millis(20);
         loop {
             let status = self.call("guest-exec-status", json!({ "pid": pid })).await?;
             if status["exited"].as_bool() == Some(true) {
@@ -50,24 +84,27 @@ impl Agent {
                 let code = status["exitcode"].as_i64().or_else(|| Some(128 + status["signal"].as_i64()?));
                 return Ok(Output { code: code.unwrap_or(-1) as i32, bytes: output });
             }
-            if timeout.is_some_and(|t| begin.elapsed() > t) {
-                bail!("{program} still runs in the VM (process {pid}) after {} s", begin.elapsed().as_secs());
-            }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_secs(2));
         }
     }
 
-    pub async fn read(&self, path: &str, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    /// Reads the file, or its first `max` bytes.
+    pub async fn read(&self, path: &str, max: Option<u64>, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let handle = self.call("guest-file-open", json!({ "path": path, "mode": "rb" })).await?;
         let result = async {
-            loop {
-                let part = self.call("guest-file-read", json!({ "handle": handle, "count": CHUNK })).await?;
-                each(&STANDARD.decode(part["buf-b64"].as_str().unwrap_or_default())?)?;
-                if part["eof"].as_bool() == Some(true) || part["count"].as_u64() == Some(0) {
-                    return Ok(());
+            let mut left = max.unwrap_or(u64::MAX);
+            while left > 0 {
+                let count = left.min(READ_AT_ONCE);
+                let part = self.call("guest-file-read", json!({ "handle": handle, "count": count })).await?;
+                let bytes = STANDARD.decode(part["buf-b64"].as_str().unwrap_or_default())?;
+                each(&bytes)?;
+                left = left.saturating_sub(bytes.len() as u64);
+                if part["eof"].as_bool() == Some(true) || bytes.is_empty() {
+                    break;
                 }
             }
+            Ok(())
         }
         .await;
         let _ = self.call("guest-file-close", json!({ "handle": handle })).await;
@@ -78,7 +115,7 @@ impl Agent {
     pub async fn write(&self, path: &str, mut next: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
         let handle = self.call("guest-file-open", json!({ "path": path, "mode": "wb" })).await?;
         let result = async {
-            let mut buffer = vec![0; CHUNK];
+            let mut buffer = vec![0; WRITE_AT_ONCE];
             loop {
                 let filled = next(&mut buffer)?;
                 if filled == 0 {
@@ -99,5 +136,30 @@ impl Agent {
         .await;
         let closed = self.call("guest-file-close", json!({ "handle": handle })).await;
         result.and(closed.map(drop))
+    }
+}
+
+/// Tidies up in the guest after a command, whatever became of the one who waited for it.
+struct Leash {
+    agent: Agent,
+    windows: bool,
+    /// The program, as long as it has not ended.
+    running: Option<i64>,
+    litter: String,
+}
+
+impl Drop for Leash {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (program, args) = if self.windows {
+            let end = self.running.map(|pid| format!("taskkill /t /f /pid {pid} & ")).unwrap_or_default();
+            ("cmd.exe", ["/d".to_owned(), "/c".into(), format!("{end}del /q {}", self.litter)].to_vec())
+        } else {
+            let end = |pid| format!("kill -s TERM -- -{pid}; sleep 2; kill -s KILL -- -{pid}; ");
+            let end = self.running.map(end).unwrap_or_default();
+            ("/bin/sh", ["-c".to_owned(), format!("{end}rm -f {}", self.litter)].to_vec())
+        };
+        let agent = self.agent.clone();
+        runtime.spawn(async move { agent.exec(program, &args).await.map(drop) });
     }
 }

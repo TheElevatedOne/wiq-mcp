@@ -9,12 +9,17 @@ use serde_json::{Value, json};
 use virt::connect::Connect;
 use virt::domain::{Domain, DomainRunningReason, DomainState, DomainStateReason};
 use virt::enumutil::Enum;
+use virt::error::ErrorNumber;
 use virt::stream::Stream;
 use virt::sys;
 
 use super::media::{self, Medium};
 use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return, wait_for_release};
 use crate::reply::hinted;
+
+/// What does not fit into the buffer of its socket (about 200 KB) libvirt sends to the guest agent
+/// from the beginning again and again, and the agent then answers nobody.
+const LONGEST_FOR_AGENT: usize = 160 * 1024;
 
 pub struct Libvirt {
     uri: String,
@@ -301,11 +306,21 @@ impl Backend for Libvirt {
     }
 
     fn agent(&self, command: &str, arguments: Value, timeout_s: i32) -> Result<Value> {
-        let text = self
-            .domain()?
-            .qemu_agent_command(&command_json(command, arguments), timeout_s, 0)
-            .map_err(|e| anyhow!("the guest agent does not answer: {}", e.message()))?;
-        unwrap_return(command, &text)
+        let text = command_json(command, arguments);
+        if text.len() > LONGEST_FOR_AGENT {
+            return Err(hinted(
+                format!("{} KB are too long for one command to the guest agent", text.len() / 1024),
+                "write a long script into a file with file_write, and run that file",
+            ));
+        }
+        let answer = self.domain()?.qemu_agent_command(&text, timeout_s, 0).map_err(|e| match e.code() {
+            // What the agent itself says stands at the end.
+            Enum::Known(ErrorNumber::AgentCommandFailed) => {
+                anyhow!("{}", e.message().split_once("': ").map_or(e.message(), |(_, own)| own))
+            }
+            _ => anyhow!("the guest agent does not answer: {}", e.message()),
+        })?;
+        unwrap_return(command, &answer)
     }
 
     fn open_channel(&self, name: &str) -> Result<ChannelIo> {
