@@ -62,10 +62,18 @@ impl Ssh {
     }
 
     pub async fn ready(&self) -> bool {
-        match self.command().await {
-            Ok(mut command) => command.arg("true").status().await.is_ok_and(|s| s.success()),
-            Err(_) => false,
+        self.check().await.is_ok()
+    }
+
+    /// Logs in. If that does not work, the error is what ssh says about it.
+    pub async fn check(&self) -> Result<()> {
+        let output = self.output("true").await?;
+        if output.code != 0 {
+            let said: Vec<String> = output.text().lines().map(|l| l.trim().to_owned()).collect();
+            // A key that has changed comes with a long warning, and the reason stands at its end.
+            bail!("ssh says: {}", said[said.len().saturating_sub(2)..].join(" "));
         }
+        Ok(())
     }
 
     pub async fn output(&self, remote: &str) -> Result<super::Output> {

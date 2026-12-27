@@ -73,7 +73,11 @@ pub async fn run(vm: &Arc<Vm>) -> String {
         found.check(key.is_file(), "SSH key", make);
     }
     if power.is_on() {
-        found.check(vm.guest.ready().await, "the guest answers", "take a screenshot to see why");
+        let silent = match config.channel() {
+            Channel::Ssh => vm.guest.ssh().check().await.err().map(|e| format!("{e:#}")),
+            _ => (!vm.guest.ready().await).then(|| "take a screenshot to see why".to_owned()),
+        };
+        found.check(silent.is_none(), "the guest answers", silent.unwrap_or_default());
         if uses_agent {
             found.check(vm.guest.agent().ping().await, "guest agent answers", "commands cannot run as SYSTEM");
         }

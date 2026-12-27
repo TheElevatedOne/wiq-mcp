@@ -37,7 +37,7 @@ async fn commands_over_ssh() -> Result<()> {
     let begin = Instant::now();
     let output = run("head -c 200000000 /dev/zero").await?;
     println!("200 MB of output: {:?}", begin.elapsed());
-    assert_eq!(output.bytes.len(), 200_000_000);
+    assert!(output.code == 0 && output.bytes.len() < 70_000_000 && output.bytes.ends_with(b"left out]\n"));
 
     // Output is there while the command runs.
     let remote = guest.start(script(Shell::Cmd, "echo first; sleep 2; echo second", &[])).await?;
@@ -91,11 +91,14 @@ async fn a_host_key_that_changes_is_refused() -> Result<()> {
     sh(&guest, "cd /etc/ssh; mkdir old; mv ssh_host_* old; ssh-keygen -A; kill -HUP $(cat /run/sshd.pid); sleep 0.5")
         .await?;
     let error = guest.run(script(Shell::Cmd, "echo in", &[]), Duration::from_secs(20)).await;
+    let reason = guest.ssh().check().await.unwrap_err().to_string();
     sh(&guest, "cd /etc/ssh; mv old/* .; rmdir old; kill -HUP $(cat /run/sshd.pid); sleep 0.5").await?;
     match error {
         Ok(o) => println!("code {}: {}", o.code, o.text()),
         Err(e) => println!("{e:#}"),
     }
+    println!("{reason}");
+    assert!(reason.contains("has changed"));
     assert_eq!(std::fs::read_to_string(&known)?, entry);
     guest.run(script(Shell::Cmd, "true", &[]), Duration::from_secs(20)).await?.ok("true")?;
     Ok(())
