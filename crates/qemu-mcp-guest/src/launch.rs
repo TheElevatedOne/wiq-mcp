@@ -66,7 +66,7 @@ pub fn launch(call: &Call, what: What, limited: bool, window_wait_ms: u64) -> An
     }
     let _ = std::fs::remove_dir_all(&folder);
     // A program that a background process has started may stay behind the other windows.
-    let found = found.map(|w| if w.focused { w } else { window::bring_to_front(&w).unwrap_or(w) });
+    let found = found.map(|w| window::bring_to_front(w.hwnd).unwrap_or(w));
     value(Launched { pid: now.pid, window: found, exit_code: now.exit_code })
 }
 

@@ -4,14 +4,15 @@ use qemu_mcp_proto::{Rect, Window, WindowAct};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOTOWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindowAsync, WM_CLOSE,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -25,6 +26,11 @@ pub fn handle(hwnd: i64) -> HWND {
 
 fn number(hwnd: HWND) -> i64 {
     hwnd.0 as isize as i64
+}
+
+pub fn exists(hwnd: i64) -> bool {
+    // SAFETY: any number may be passed.
+    unsafe { IsWindow(Some(handle(hwnd))) }.as_bool()
 }
 
 /// The window that a user would call the one in front. Windows sometimes gives the focus to
@@ -120,7 +126,7 @@ pub fn act(hwnd: i64, act: WindowAct) -> Answer {
     let window = handle(hwnd);
     // SAFETY: a window may disappear at any time; all of these calls then only fail.
     unsafe {
-        if !IsWindow(Some(window)).as_bool() {
+        if !exists(hwnd) {
             return Err(fault("this window is gone"));
         }
         match act {
@@ -173,9 +179,15 @@ fn wait_until(is_done: impl Fn() -> bool) -> bool {
     true
 }
 
-pub fn bring_to_front(window: &Window) -> Option<Window> {
-    focus(handle(window.hwnd)).ok()?;
-    describe(handle(window.hwnd))
+/// Returns the window as it is afterwards, if that has worked.
+pub fn bring_to_front(hwnd: i64) -> Option<Window> {
+    let window = handle(hwnd);
+    let now = describe(window)?;
+    if now.focused {
+        return Some(now);
+    }
+    focus(window).ok()?;
+    describe(window)
 }
 
 fn focus(window: HWND) -> Answer {
@@ -188,13 +200,14 @@ fn focus(window: HWND) -> Answer {
         // A window with an open dialog cannot have the focus, its dialog can.
         let target = GetLastActivePopup(window);
         let target = if IsWindowVisible(target).as_bool() { target } else { window };
-        for attempt in 0..5 {
+        for attempt in 0..6 {
             // Windows only lets the program take the focus from which the last input came.
-            // Alt also works, but it opens the menu of some programs.
-            if attempt < 3 {
-                nudge();
-            } else {
-                tap(VK_MENU);
+            match attempt {
+                0..3 => nudge(),
+                3 => share_input(GetForegroundWindow(), target),
+                // Closes an open menu, which also keeps the focus. But it opens the menu of
+                // some programs.
+                _ => tap(VK_MENU),
             }
             let _ = SetForegroundWindow(target);
             std::thread::sleep(Duration::from_millis(60));
@@ -205,4 +218,19 @@ fn focus(window: HWND) -> Answer {
         }
     }
     Err(fault_with("Windows did not give the focus to this window", "click into it with mouse"))
+}
+
+/// Threads that share their input also share the right to set the window in front.
+fn share_input(front: HWND, target: HWND) {
+    // SAFETY: as above. A window that hangs would hold up this thread as well.
+    unsafe {
+        if IsHungAppWindow(front).as_bool() || IsHungAppWindow(target).as_bool() {
+            return;
+        }
+        let (here, there) = (GetCurrentThreadId(), GetWindowThreadProcessId(front, None));
+        if there != 0 && there != here && AttachThreadInput(here, there, true).as_bool() {
+            let _ = SetForegroundWindow(target);
+            let _ = AttachThreadInput(here, there, false);
+        }
+    }
 }
