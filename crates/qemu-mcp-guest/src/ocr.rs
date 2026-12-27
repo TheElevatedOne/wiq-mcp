@@ -21,8 +21,12 @@ pub fn read(area: Option<Rect>) -> Answer {
     if area.w < 4 || area.h < 4 {
         return Err(fault("this part of the screen is empty"));
     }
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| {
-        fault_with("Windows has no text recognition for its display language", "install the OCR feature of a language")
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
+        let reason = Some(e.message()).filter(|m| !m.is_empty()).map(|m| format!(": {m}")).unwrap_or_default();
+        fault_with(
+            format!("Windows has no text recognition for its display language{reason}"),
+            "install the OCR feature of a language",
+        )
     })?;
     // Text of programs is small for a recogniser that was made for photos.
     let most = OcrEngine::MaxImageDimension().unwrap_or(2600) as i32;

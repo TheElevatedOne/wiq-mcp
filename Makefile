@@ -11,7 +11,7 @@ GUEST_ENV   := RUSTUP_HOME=$(ROOT)/rustup CARGO_HOME=$(ROOT)/cargo PATH=$(MINGW)
 PREFIX      ?= /usr/local
 DESTDIR     ?=
 
-.PHONY: all host guest guest-clippy toolchain completions install
+.PHONY: all host guest guest-clippy guest-test toolchain completions install
 
 all: host
 
@@ -44,6 +44,11 @@ guest: toolchain
 
 guest-clippy: toolchain
 	$(GUEST_ENV) $(GUEST_CARGO) clippy --release --locked --target $(TARGET) -p qemu-mcp-guest
+
+# Runs the helper under Wine on an invisible display. Needs wine and gamescope.
+guest-test: toolchain
+	$(GUEST_ENV) $(GUEST_CARGO) build --release --locked --target $(TARGET) -p qemu-mcp-guest --bins --examples
+	cargo test --locked -p qemu-mcp-core --test guest_wine -- --ignored --nocapture
 
 completions: host
 	target/release/qemu-mcp completions bash > completions/qemu-mcp.bash

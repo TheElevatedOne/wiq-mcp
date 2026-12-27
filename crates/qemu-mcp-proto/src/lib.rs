@@ -8,7 +8,7 @@ mod frame;
 mod ops;
 mod script;
 
-pub use frame::{Decoder, Frame, MAX_PAYLOAD, encode};
+pub use frame::{Decoder, Frame, MAX_HEADER, MAX_PAYLOAD, encode};
 pub use ops::*;
 pub use script::{script_command, windows_script};
 

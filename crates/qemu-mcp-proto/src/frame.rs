@@ -4,7 +4,7 @@ use crate::{Fault, Op};
 
 const MAGIC: [u8; 4] = *b"QMf1";
 const PREFIX: usize = 12;
-const MAX_HEADER: usize = 16 << 20;
+pub const MAX_HEADER: usize = 16 << 20;
 pub const MAX_PAYLOAD: usize = 1 << 20;
 
 /// One message. `Data` carries bytes beside the header, everything else is JSON only.
