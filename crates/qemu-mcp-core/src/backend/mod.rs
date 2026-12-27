@@ -1,6 +1,7 @@
 //! Control of a virtual machine from the outside. Works without anything in the guest.
 
 mod libvirt;
+mod media;
 mod qmp;
 
 use std::io::{Read, Write};
@@ -79,6 +80,9 @@ pub enum Pointer {
     },
 }
 
+/// Names of attachments begin with this. libvirt keeps only names that start with "ua-".
+pub const USB_ALIAS: &str = "ua-qemu-mcp-usb-";
+
 /// A host USB device as the hypervisor should see it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsbAddress {
@@ -100,12 +104,10 @@ pub struct ChannelIo {
 /// All calls block. Use [`on`] from async code.
 pub trait Backend: Send + Sync {
     fn power(&self) -> Result<Power>;
-    /// Tells two runs of the same VM apart.
+    /// Tells two runs of the same VM apart. Nothing while it is off.
     fn run_id(&self) -> Result<Option<String>>;
     fn memory_bytes(&self) -> Result<Option<u64>>;
-    /// Returns whether the VM goes on from its saved state. libvirt throws a state away that was
-    /// not written to its end, and boots.
-    fn start(&self) -> Result<bool>;
+    fn start(&self) -> Result<()>;
     fn save(&self) -> Result<()>;
     fn pause(&self, on: bool) -> Result<()>;
     fn shutdown(&self) -> Result<()>;
@@ -123,6 +125,18 @@ pub trait Backend: Send + Sync {
     fn usb_detach(&self, device: &UsbAddress) -> Result<()>;
     fn set_network(&self, on: bool) -> Result<()>;
     fn addresses(&self) -> Result<Vec<String>>;
+
+    /// The devices in the running VM that [`Self::usb_attach`] has put there, whichever
+    /// process called it.
+    fn usb_attached(&self) -> Result<Vec<UsbAddress>> {
+        Ok(Vec::new())
+    }
+
+    /// Whether the present run began with a boot. libvirt boots by itself if a saved state is
+    /// incomplete.
+    fn has_booted(&self) -> Result<bool> {
+        Ok(false)
+    }
 
     /// For what only libvirt can do: checkpoints and changing the definition.
     fn libvirt(&self) -> Option<&Libvirt> {

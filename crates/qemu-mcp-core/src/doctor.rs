@@ -97,11 +97,15 @@ pub async fn run(vm: &Arc<Vm>) -> String {
         }
     }
     let hooks = &vm.global.hooks;
-    for (name, hook) in
-        [("before_start", &hooks.before_start), ("renew", &hooks.renew), ("after_save", &hooks.after_save)]
-    {
+    for (name, hook) in [
+        ("before_start", &hooks.before_start),
+        ("after_start", &hooks.after_start),
+        ("renew", &hooks.renew),
+        ("after_save", &hooks.after_save),
+    ] {
         let Some(hook) = hook else { continue };
-        let program = hook.split_whitespace().next().unwrap_or_default();
+        // Variables may stand in front of the program.
+        let program = hook.split_whitespace().find(|w| !w.contains('=')).unwrap_or_default();
         let exists = !program.contains('/') || expand(program).is_file();
         found.check(exists, format!("hook {name}"), format!("{program} does not exist"));
     }

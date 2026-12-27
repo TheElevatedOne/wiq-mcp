@@ -80,7 +80,11 @@ impl Capture {
         let base = format!(r"{GUEST_DIR}\captures\{name}");
         if matches!(kind, Kind::Usb | Kind::Network | Kind::FilesRegistry) {
             let folder = format!(r"{GUEST_DIR}\captures");
-            let make = format!("New-Item -ItemType Directory -Force -Path {} | Out-Null", ps_quote(&folder));
+            let make = format!(
+                "New-Item -ItemType Directory -Force -Path {} | Out-Null\n{}",
+                ps_quote(&folder),
+                remove(&[&format!("{base}.*"), &format!("{base}-hub*")])
+            );
             vm.guest.run(Script::powershell(make), Duration::from_secs(30)).await?.ok("creating the folder")?;
         }
         let (files, running) = match kind {
@@ -138,6 +142,7 @@ impl Capture {
                     vm.guest.job_kill(remote).await?;
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     vm.guest.pull(from, to).await?;
+                    let _ = vm.guest.run(Script::powershell(remove(&[from])), Duration::from_secs(30)).await;
                     // A capture without packets is only the header of the file.
                     if parts.len() > 1 && std::fs::metadata(to)?.len() <= 24 {
                         std::fs::remove_file(to)?;
@@ -159,6 +164,7 @@ impl Capture {
                 );
                 vm.guest.run(Script::powershell(text), long).await?.ok("pktmon stop")?;
                 vm.guest.pull(&pcap, &self.files[0]).await?;
+                let _ = vm.guest.run(Script::powershell(remove(&[&pcap])), Duration::from_secs(30)).await;
             }
             Running::Procmon { program, base } => {
                 let text = format!(
@@ -170,7 +176,9 @@ impl Capture {
                     ps_quote(&format!("{base}.csv"))
                 );
                 vm.guest.run(Script::powershell(text), long).await?.ok("exporting the recording")?;
-                vm.guest.pull(&format!("{base}.csv"), &self.files[0]).await?;
+                let csv = format!("{base}.csv");
+                vm.guest.pull(&csv, &self.files[0]).await?;
+                let _ = vm.guest.run(Script::powershell(remove(&[&csv])), Duration::from_secs(30)).await;
                 notes.push(busiest(&self.files[0]).unwrap_or_default());
                 notes.push(format!("the original is {base}.pml in the VM"));
             }
@@ -192,6 +200,12 @@ impl Capture {
         lines.extend(notes.into_iter().filter(|n| !n.is_empty()));
         Ok(lines.join("\n"))
     }
+}
+
+/// A command that removes files of earlier or finished captures from the guest.
+fn remove(patterns: &[&str]) -> String {
+    let list: Vec<String> = patterns.iter().map(|p| ps_quote(p)).collect();
+    format!("Remove-Item -Path {} -Force -ErrorAction SilentlyContinue\nexit 0", list.join(", "))
 }
 
 /// One recorder per root hub, because USBPcap cannot tell on which one the device is.

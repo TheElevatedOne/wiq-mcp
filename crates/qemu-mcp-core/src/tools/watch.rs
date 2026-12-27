@@ -61,6 +61,7 @@ pub async fn usb(cx: &Context, args: UsbArgs) -> Result<Reply> {
         UsbAction::Attach => {
             let vm = cx.vm(&args.vm)?;
             let Some(device) = &args.device else { bail!("name the device") };
+            let _turn = vm.hardware().await?;
             let attachment = vm.usb_attach(device).await?;
             vm.remember();
             let follow = if vm.config.usb.follow_id_changes {
@@ -76,6 +77,7 @@ pub async fn usb(cx: &Context, args: UsbArgs) -> Result<Reply> {
         }
         UsbAction::Detach => {
             let vm = cx.vm(&args.vm)?;
+            let _turn = vm.hardware().await?;
             let lines = vm.usb_detach(args.device.as_deref()).await?;
             vm.remember();
             if lines.is_empty() {
@@ -145,6 +147,12 @@ pub async fn capture(cx: &Context, args: CaptureArgs) -> Result<Reply> {
                 None => cx.output_dir(&vm)?,
             };
             std::fs::create_dir_all(&dir)?;
+            let files = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+            let mut same_name = files
+                .filter(|f| f.strip_prefix(&name).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-'])));
+            if let Some(file) = same_name.next() {
+                bail!("{file} from an earlier capture is in {} already. Choose another name", dir.display());
+            }
             if matches!(kind, Kind::UsbHost) && vm.state().usb.is_empty() {
                 return Err(hinted(
                     "usb_host only records devices that are in the VM, and there is none",

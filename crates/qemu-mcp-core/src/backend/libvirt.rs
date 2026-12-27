@@ -1,16 +1,19 @@
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
-use serde_json::Value;
+use serde_json::{Value, json};
 use virt::connect::Connect;
 use virt::domain::{Domain, DomainRunningReason, DomainState, DomainStateReason};
 use virt::enumutil::Enum;
 use virt::stream::Stream;
 use virt::sys;
 
-use super::{Backend, ChannelIo, Power, UsbAddress, command_json, unwrap_return, wait_for_release};
+use super::media::{self, Medium};
+use super::{Backend, ChannelIo, Power, USB_ALIAS, UsbAddress, command_json, unwrap_return, wait_for_release};
 use crate::reply::hinted;
 
 pub struct Libvirt {
@@ -37,9 +40,8 @@ impl Libvirt {
 
     fn connect(&self) -> Result<Connect> {
         let mut slot = self.connection.lock().unwrap();
-        // `is_alive` does not notice that libvirtd was restarted, a question does.
         if let Some(connection) = slot.as_ref()
-            && connection.lib_version().is_ok()
+            && connection.is_alive().unwrap_or(false)
         {
             return Ok(connection.clone());
         }
@@ -59,9 +61,20 @@ impl Libvirt {
     }
 
     pub fn domain(&self) -> Result<Domain> {
-        self.connect()?
-            .lookup_domain_by_name(&self.domain)
-            .map_err(|e| anyhow!("no VM \"{}\" at {}: {}", self.domain, self.uri, e.message()))
+        Ok(self.look_up()?.1)
+    }
+
+    /// The connection and the VM. That libvirt's daemon was restarted shows only when a call
+    /// fails, so this first one is repeated over a new connection.
+    fn look_up(&self) -> Result<(Connect, Domain)> {
+        let mut connection = self.connect()?;
+        let mut found = connection.lookup_domain_by_name(&self.domain);
+        if found.is_err() && !connection.is_alive().unwrap_or(false) {
+            connection = self.connect()?;
+            found = connection.lookup_domain_by_name(&self.domain);
+        }
+        let domain = found.map_err(|e| anyhow!("no VM \"{}\" at {}: {}", self.domain, self.uri, e.message()))?;
+        Ok((connection, domain))
     }
 
     /// Definition of the running VM, or the one for the next boot.
@@ -158,13 +171,59 @@ impl Libvirt {
         Ok(())
     }
 
-    pub fn checkpoint_restore(&self, name: &str) -> Result<()> {
-        let snapshot = Domain::lookup_snapshot_by_name(&self.domain()?, name, 0).map_err(plain)?;
-        snapshot.revert(sys::VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING).map_err(plain)
+    /// Returns what the user should know although it worked.
+    pub fn checkpoint_restore(&self, name: &str) -> Result<Vec<String>> {
+        let domain = self.domain()?;
+        let find = || Domain::lookup_snapshot_by_name(&domain, name, 0).map_err(plain);
+        let definition = || find()?.xml_desc(sys::VIR_DOMAIN_SNAPSHOT_XML_SECURE).map_err(plain);
+        let redefine = |xml: &str| {
+            domain.create_snapshot_xml(xml, sys::VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE).map(drop).map_err(plain)
+        };
+        let (without, media) = media::take_out(&definition()?)?;
+        if !media.is_empty() {
+            redefine(&without).context("taking the CDs out for the restore")?;
+        }
+        let result = find()?.revert(sys::VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING).map_err(plain);
+        let mut notes = Vec::new();
+        if !media.is_empty() {
+            let back = definition().and_then(|xml| redefine(&media::put_back(&xml, &media)?));
+            if let Err(e) = back {
+                notes.push(format!("The checkpoint has forgotten which CDs were inserted: {e:#}"));
+            }
+        }
+        result?;
+        for medium in &media {
+            if let Err(e) = self.insert(&domain, medium) {
+                notes.push(format!("The drive {} is empty now: {e:#}", medium.target));
+            }
+        }
+        Ok(notes)
+    }
+
+    fn insert(&self, domain: &Domain, medium: &Medium) -> Result<()> {
+        let alias = media::alias(&self.xml(false)?, &medium.target)?.context("the VM has no such drive")?;
+        // libvirt does not look at the trays when a VM continues from saved memory, and then does not open them.
+        self.monitor("blockdev-open-tray", json!({ "id": alias, "force": true }))?;
+        std::thread::sleep(Duration::from_millis(300));
+        let flags = sys::VIR_DOMAIN_AFFECT_LIVE | sys::VIR_DOMAIN_DEVICE_MODIFY_FORCE;
+        domain.update_device_flags(&medium.disk, flags).map_err(plain)?;
+        self.monitor("blockdev-close-tray", json!({ "id": alias }))?;
+        Ok(())
     }
 
     pub fn checkpoint_delete(&self, name: &str) -> Result<()> {
         Domain::lookup_snapshot_by_name(&self.domain()?, name, 0).map_err(plain)?.delete(0).map_err(plain)
+    }
+
+    /// When the process of the VM began, in ms: libvirt writes this file at that moment.
+    fn began(&self) -> Option<u128> {
+        let folder = match self.uri.split('?').next()? {
+            "qemu:///system" => PathBuf::from("/run/libvirt/qemu"),
+            "qemu:///session" => dirs::runtime_dir()?.join("libvirt/qemu/run"),
+            _ => return None,
+        };
+        let file = std::fs::metadata(folder.join(format!("{}.pid", self.domain))).ok()?;
+        Some(file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis())
     }
 
     /// How far a save has come: bytes done and in total.
@@ -189,29 +248,26 @@ impl Backend for Libvirt {
             Enum::Known(DomainState::Shutdown) => Power::Other("shutting down".into()),
             Enum::Known(DomainState::Crashed) => Power::Other("crashed".into()),
             Enum::Known(DomainState::PMSuspended) => Power::Other("asleep".into()),
-            // The crate returns this when the call has failed.
-            Enum::Known(DomainState::NoState) | Enum::Unknown(_) => {
-                bail!("libvirt does not know the state of \"{}\"", self.domain)
-            }
+            other => Power::Other(format!("in the state {other:?}")),
         })
     }
 
+    /// The number alone is not enough: libvirtd counts from 1 again after each restart, and
+    /// on Arch it ends after two minutes without a client.
     fn run_id(&self) -> Result<Option<String>> {
-        Ok(self.domain()?.id().map(|id| id.to_string()))
+        let Some(id) = self.domain()?.id() else { return Ok(None) };
+        Ok(Some(match self.began() {
+            Some(began) => format!("{id}@{began}"),
+            None => id.to_string(),
+        }))
     }
 
     fn memory_bytes(&self) -> Result<Option<u64>> {
         Ok(Some(self.domain()?.max_memory().map_err(plain)? * 1024))
     }
 
-    fn start(&self) -> Result<bool> {
-        let domain = self.domain()?;
-        let saved = domain.has_managed_save(0).map_err(plain)?;
-        domain.create().map_err(plain)?;
-        let (_, reason) = domain.state().map_err(plain)?;
-        let booted = DomainStateReason::Running(Enum::Known(DomainRunningReason::Booted));
-        // libvirt's fake driver calls everything booted.
-        Ok(saved && (reason != Enum::Known(booted) || self.uri.starts_with("test:")))
+    fn start(&self) -> Result<()> {
+        self.domain()?.create().map_err(plain)
     }
 
     fn save(&self) -> Result<()> {
@@ -239,8 +295,7 @@ impl Backend for Libvirt {
     }
 
     fn screenshot(&self) -> Result<RgbImage> {
-        let connection = self.connect()?;
-        let domain = connection.lookup_domain_by_name(&self.domain).map_err(plain)?;
+        let (connection, domain) = self.look_up()?;
         let stream = Stream::new(&connection, 0).map_err(plain)?;
         domain.screenshot(&stream, 0, 0).map_err(plain)?;
         let mut picture = Vec::new();
@@ -304,6 +359,19 @@ impl Backend for Libvirt {
         self.detach_live(&usb_xml(device))
     }
 
+    fn usb_attached(&self) -> Result<Vec<UsbAddress>> {
+        ours_among(&self.xml(false)?)
+    }
+
+    fn has_booted(&self) -> Result<bool> {
+        // libvirt's fake driver calls every start a boot.
+        if self.uri.starts_with("test:") {
+            return Ok(false);
+        }
+        let (_, reason) = self.domain()?.state().map_err(plain)?;
+        Ok(matches!(reason, Enum::Known(DomainStateReason::Running(Enum::Known(DomainRunningReason::Booted)))))
+    }
+
     fn set_network(&self, on: bool) -> Result<()> {
         let xml = self.xml(false)?;
         let doc = roxmltree::Document::parse(&xml)?;
@@ -352,6 +420,19 @@ impl Backend for Libvirt {
         }
         Ok(Vec::new())
     }
+}
+
+/// The USB devices in a definition that this program has attached.
+fn ours_among(xml: &str) -> Result<Vec<UsbAddress>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let devices = doc.descendants().filter(|n| n.has_tag_name("hostdev")).filter_map(|device| {
+        let alias = device.children().find(|c| c.has_tag_name("alias"))?.attribute("name")?;
+        let address = device.descendants().find(|c| c.has_tag_name("address") && c.has_attribute("device"))?;
+        let number = |key| address.attribute(key)?.parse().ok();
+        let found = UsbAddress { bus: number("bus")?, device: number("device")?, alias: alias.to_owned() };
+        alias.starts_with(USB_ALIAS).then_some(found)
+    });
+    Ok(devices.collect())
 }
 
 fn usb_xml(device: &UsbAddress) -> String {
@@ -423,11 +504,22 @@ mod tests {
         vm.pause(false).unwrap();
         vm.domain().unwrap().managed_save(0).unwrap();
         assert_eq!(vm.power().unwrap(), Power::Off { saved: true });
-        assert!(vm.start().unwrap());
+        vm.start().unwrap();
         assert_eq!(vm.power().unwrap(), Power::Running);
         assert!(!vm.domain().unwrap().has_managed_save(0).unwrap());
         assert!(vm.screenshot().unwrap().width() > 0);
         vm.keys(&[125, 19], 50).unwrap();
+    }
+
+    #[test]
+    fn only_devices_of_this_program_are_found() {
+        let mine = UsbAddress { bus: 3, device: 12, alias: format!("{USB_ALIAS}77-0") };
+        // What libvirt makes of an attachment: the place in the VM is an address as well.
+        let shown = usb_xml(&mine).replace("</hostdev>", "<address type='usb' bus='0' port='2'/></hostdev>");
+        let other =
+            "<hostdev type='usb'><source><address bus='1' device='4'/></source><alias name='hostdev0'/></hostdev>";
+        let xml = format!("<domain><devices>{other}{shown}</devices></domain>");
+        assert_eq!(ours_among(&xml).unwrap(), [mine]);
     }
 
     #[test]

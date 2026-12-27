@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{Context, count, ui};
 use crate::backend::{Button, Pointer, on};
-use crate::config::{Channel, Screen};
+use crate::config::Screen;
 use crate::input;
 use crate::reply::{Reply, from_guest, hinted};
 use crate::screen::{View, difference, is_blank, render};
@@ -175,15 +175,13 @@ pub async fn mouse(cx: &Context, args: MouseArgs) -> Result<Reply> {
         _ => None,
     };
     let held = args.hold.as_deref().map(input::parse_chord).transpose()?;
-    if held.is_some() && vm.config.channel() != Channel::Helper {
-        // The virtual keyboard of libvirt only knows whole key presses.
-        bail!("holding keys while clicking needs the guest helper");
-    }
     if let Some(keys) = &held {
         hold_keys(&vm, keys, true).await?;
     }
     let result = move_mouse(&vm, &args, from, end, view.screen).await;
     if let Some(keys) = &held {
+        // Give the program time to look at the keys before they go up again.
+        tokio::time::sleep(Duration::from_millis(60)).await;
         hold_keys(&vm, keys, false).await?;
     }
     result?;
@@ -449,13 +447,31 @@ pub struct WaitArgs {
 
 pub async fn wait_for(cx: &Context, args: WaitArgs) -> Result<Reply> {
     let vm = cx.vm(&args.vm)?;
+    if args.text.is_none()
+        && args.window.is_none()
+        && args.element.is_none()
+        && args.screen_still.is_none()
+        && args.process_end.is_none()
+        && args.job_end.is_none()
+        && args.file.is_none()
+    {
+        bail!("name what to wait for: text, window, element, screen_still, process_end, job_end or file");
+    }
     let begin = Instant::now();
     let limit = Duration::from_secs(args.timeout_s.unwrap_or(60).min(1500));
     let mut told = Instant::now();
     let mut last: Option<(RgbImage, Instant)> = None;
+    let mut failing: Option<Instant> = None;
     let outcome = loop {
-        if let Some(outcome) = check(&vm, &args, &mut last).await? {
-            break Some(outcome);
+        match check(&vm, &args, &mut last).await {
+            Ok(Some(outcome)) => break Some(outcome),
+            Ok(None) => failing = None,
+            // A program that starts or a guest that is busy may not answer for a moment.
+            Err(e) => {
+                if failing.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(15).min(limit) {
+                    return Err(e);
+                }
+            }
         }
         if begin.elapsed() > limit {
             break None;
@@ -465,7 +481,8 @@ pub async fn wait_for(cx: &Context, args: WaitArgs) -> Result<Reply> {
             vm.state().last_used = Instant::now();
             cx.progress(format!("Still waiting after {} s", begin.elapsed().as_secs()));
         }
-        let pause = if args.text.is_some() { 800 } else { 300 };
+        // Text recognition and a new PowerShell per look cost more than the others.
+        let pause = if args.text.is_some() || args.process_end.is_some() { 800 } else { 300 };
         tokio::time::sleep(Duration::from_millis(pause)).await;
     };
     let seconds = begin.elapsed().as_secs_f32();
@@ -520,9 +537,7 @@ async fn check(vm: &Arc<Vm>, args: &WaitArgs, last: &mut Option<(RgbImage, Insta
         let state = vm.guest.job_state(&remote, Duration::from_secs(5)).await?;
         return Ok((!state.running).then(|| format!("Job {number} ended with exit code {}", state.code.unwrap_or(-1))));
     }
-    let Some(still) = args.screen_still else {
-        bail!("name what to wait for: text, window, element, screen_still, process_end, job_end or file");
-    };
+    let Some(still) = args.screen_still else { return Ok(None) };
     let now = grab(vm).await?;
     let since = match last {
         Some((picture, since)) if difference(picture, &now) < 0.0005 => *since,

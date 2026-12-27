@@ -113,13 +113,15 @@ async fn a_saved_state_that_cannot_be_used_is_kept() -> Result<()> {
     let mut partial = std::fs::File::options().write(true).open(&file)?;
     partial.write_all(b"LibvirtQemudPart")?;
     drop(partial);
-    assert!(!on(&guest.backend, |b| b.start()).await?, "it was booted, not resumed");
+    on(&guest.backend, |b| b.start()).await?;
+    assert!(on(&guest.backend, |b| b.has_booted()).await?);
     on(&guest.backend, |b| b.power_off()).await?;
 
     std::fs::rename(&copy, &file)?;
     // libvirt only looks for the file when it starts or saves.
     restart_libvirt().await?;
-    assert!(on(&guest.backend, |b| b.start()).await?, "it was resumed");
+    on(&guest.backend, |b| b.start()).await?;
+    assert!(!on(&guest.backend, |b| b.has_booted()).await?);
     running("bios").await?;
     Ok(())
 }

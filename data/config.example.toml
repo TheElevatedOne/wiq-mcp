@@ -68,7 +68,8 @@ os = "other"
 
 [hooks]                          # shell commands, run in the folder of the session
 # before_start = "my-ram-broker claim 8G"   # if it fails, the VM is not started
-# renew = "my-ram-broker claim 8G"          # every renew_minutes while the VM is in use
+# after_start = "my-ram-broker claim 1G"    # as soon as the VM runs, because its RAM is in use by then
+# renew = "my-ram-broker claim 1G"          # every renew_minutes while the VM is in use
 # renew_minutes = 60
 # after_save = "my-ram-broker release"
 # pass_env = ["CLAUDE_CODE_SESSION_ID"]     # variables of the session that hooks may see

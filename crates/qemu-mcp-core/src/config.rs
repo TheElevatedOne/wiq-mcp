@@ -14,6 +14,9 @@ pub struct Config {
     pub defaults: Defaults,
     pub vm: BTreeMap<String, VmConfig>,
     pub hooks: Hooks,
+    /// The file as it was read, for a daemon that takes over a VM.
+    #[serde(skip)]
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -236,7 +239,11 @@ impl Default for Confirm {
 pub struct Hooks {
     /// Shell commands. When this one fails, the VM is not started and its output is the answer.
     pub before_start: Option<String>,
-    /// Runs every `renew_minutes` while the VM is in use.
+    /// Runs as soon as the VM runs, before its guest is ready. From here on its RAM is really
+    /// in use, so a reservation that `before_start` made can be replaced by a small one.
+    pub after_start: Option<String>,
+    /// Runs every `renew_minutes` while the VM is in use, and when a session takes over a VM
+    /// that already runs.
     pub renew: Option<String>,
     pub renew_minutes: u64,
     /// Runs after the VM was saved, and after a start that failed.
@@ -249,6 +256,7 @@ impl Default for Hooks {
     fn default() -> Self {
         Self {
             before_start: None,
+            after_start: None,
             renew: None,
             renew_minutes: 60,
             after_save: None,
@@ -278,7 +286,8 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Config = toml::from_str(text)?;
+        let mut config: Config = toml::from_str(text)?;
+        config.text = text.to_owned();
         if let Some(name) = &config.default_vm
             && !config.vm.contains_key(name)
         {

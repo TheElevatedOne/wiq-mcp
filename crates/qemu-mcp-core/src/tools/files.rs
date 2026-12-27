@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -100,6 +101,10 @@ pub struct PullArgs {
     guest_paths: Vec<String>,
     /// Folder on the host, relative to the project. The captures folder without it.
     host_folder: Option<String>,
+    /// Replace what has the same name on the host. Without it the copy gets a number, such
+    /// as log-2.txt.
+    #[serde(default)]
+    overwrite: bool,
 }
 
 pub async fn pull(cx: &Context, args: PullArgs) -> Result<Reply> {
@@ -109,6 +114,7 @@ pub async fn pull(cx: &Context, args: PullArgs) -> Result<Reply> {
         None => cx.output_dir(&vm)?,
     };
     let mut files: Vec<(FileEntry, String)> = Vec::new();
+    let mut taken = HashSet::new();
     for path in &args.guest_paths {
         let (folder, name) = path.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']).unwrap_or((".", path));
         let found = vm.guest.list(folder, Some(name), false, MANY).await?;
@@ -116,12 +122,17 @@ pub async fn pull(cx: &Context, args: PullArgs) -> Result<Reply> {
             return Err(hinted(format!("the guest has no {path}"), "look with file_list"));
         }
         for entry in found {
-            let base = guest_name(&entry.path).to_owned();
+            let base =
+                free_name(guest_name(&entry.path), &mut taken, |name| !args.overwrite && to.join(clean(name)).exists());
             if !entry.dir {
                 files.push((entry, base));
                 continue;
             }
-            for inner in vm.guest.list(&entry.path, None, true, MANY).await? {
+            let below = vm.guest.list(&entry.path, None, true, MANY).await?;
+            if below.len() >= MANY {
+                bail!("{path} holds more than {MANY} files. Pack it first, for example with tar.exe");
+            }
+            for inner in below {
                 if !inner.dir {
                     let rest = inner.path[entry.path.len().min(inner.path.len())..].replace('\\', "/");
                     files.push((inner, format!("{base}/{}", rest.trim_start_matches('/'))));
@@ -139,6 +150,19 @@ pub async fn pull(cx: &Context, args: PullArgs) -> Result<Reply> {
         lines.push(format!("{}  {}  sha256 {}", target.display(), human_size(done.size), done.sha256));
     }
     Ok(Reply::text(format!("{}, {}:\n{}", count(files.len(), "file"), human_size(total), short_list(&lines))))
+}
+
+/// `name`, or with a number if it was used in this call or exists already.
+fn free_name(name: &str, taken: &mut HashSet<String>, exists: impl Fn(&str) -> bool) -> String {
+    let (stem, extension) = match name.rfind('.') {
+        Some(at) if at > 0 => name.split_at(at),
+        _ => (name, ""),
+    };
+    let numbered = (2..).map(|n| format!("{stem}-{n}{extension}"));
+    let free = std::iter::once(name.to_owned()).chain(numbered).find(|n| !taken.contains(n) && !exists(n));
+    let free = free.unwrap_or_else(|| name.to_owned());
+    taken.insert(free.clone());
+    free
 }
 
 /// The guest chooses these names, so they must not lead out of the target folder.
@@ -184,7 +208,7 @@ pub async fn read(cx: &Context, args: ReadArgs) -> Result<Reply> {
 }
 
 /// Text in UTF-8 or UTF-16, which many Windows programs write.
-fn decode(bytes: &[u8]) -> Option<String> {
+pub fn decode(bytes: &[u8]) -> Option<String> {
     let wide = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| from(*c)).collect();
         String::from_utf16_lossy(&units)
@@ -257,6 +281,17 @@ mod tests {
     #[test]
     fn names_of_the_guest_stay_inside() {
         assert_eq!(clean("a/../../b//c.txt"), PathBuf::from("a/b/c.txt"));
+    }
+
+    #[test]
+    fn a_copy_never_replaces_another_file() {
+        let mut taken = HashSet::new();
+        let mut name = |name| free_name(name, &mut taken, |n| n == "log.txt" || n == "log-2.txt");
+        assert_eq!(
+            [name("log.txt"), name("log.txt"), name("Logs"), name("Logs")],
+            ["log-3.txt", "log-4.txt", "Logs", "Logs-2"]
+        );
+        assert_eq!(name(".config"), ".config");
     }
 
     #[test]

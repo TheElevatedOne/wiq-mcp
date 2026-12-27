@@ -14,6 +14,8 @@ pub mod runlog;
 pub mod screen;
 pub mod setup;
 pub mod state_diff;
+#[cfg(test)]
+mod testing;
 pub mod tools;
 pub mod usb;
 pub mod vm;
@@ -22,15 +24,24 @@ use std::path::PathBuf;
 
 /// Known hosts, inventories, the setup image.
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    return testing::folder().join("data");
+    #[cfg(not(test))]
     dirs::data_dir().unwrap_or_default().join("qemu-mcp")
 }
 
 /// Logs of what was done.
 pub fn state_dir() -> PathBuf {
+    #[cfg(test)]
+    return testing::folder().join("state");
+    #[cfg(not(test))]
     dirs::state_dir().unwrap_or_default().join("qemu-mcp")
 }
 
 /// Socket and state of the daemon.
 pub fn runtime_dir() -> PathBuf {
+    #[cfg(test)]
+    return testing::folder().join("run");
+    #[cfg(not(test))]
     dirs::runtime_dir().unwrap_or_else(state_dir).join("qemu-mcp")
 }
