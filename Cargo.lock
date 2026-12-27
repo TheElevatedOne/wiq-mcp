@@ -1138,6 +1138,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qemu-mcp-test-helper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "qemu-mcp-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

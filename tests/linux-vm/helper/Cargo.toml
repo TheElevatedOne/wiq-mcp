@@ -1,0 +1,15 @@
+[package]
+name = "qemu-mcp-test-helper"
+description = "Stands in for the Windows helper inside the Linux test VM"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+qemu-mcp-proto.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

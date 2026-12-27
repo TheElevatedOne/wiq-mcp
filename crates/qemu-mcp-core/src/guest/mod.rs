@@ -160,9 +160,12 @@ impl Guest {
         self.helper.lock().await.clone().filter(|h| h.is_alive())
     }
 
-    /// Closes the channel. Has to happen before a save, so that no half message is saved.
+    /// Closes the channel, also for forwards and calls that still use it. Has to happen before a
+    /// save, so that no half message is saved.
     pub async fn disconnect(&self) {
-        *self.helper.lock().await = None;
+        if let Some(helper) = self.helper.lock().await.take() {
+            helper.close().await;
+        }
     }
 
     /// Whether the guest can take commands.
@@ -421,6 +424,10 @@ impl Guest {
                         break;
                     }
                     exchange.send(&buffer[..n]).await?;
+                    // A disk that is full or a name that is not allowed shows early.
+                    if let Some(Event::Done(_)) = exchange.arrived()? {
+                        bail!("the helper did not take all of {path}");
+                    }
                 }
                 exchange.finish_sending().await?;
                 let written: FileDone = loop {

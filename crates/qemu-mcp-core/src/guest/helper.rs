@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -15,20 +15,89 @@ use tokio::sync::{mpsc, oneshot};
 use crate::backend::ChannelIo;
 use crate::reply::hinted;
 
-type Waiting = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Frame>>>>;
+/// A helper that has not answered a question for this long is given up.
+const SILENCE: Duration = Duration::from_secs(30);
 
 pub struct Helper {
     outgoing: mpsc::Sender<Vec<u8>>,
-    waiting: Waiting,
+    line: Arc<Line>,
     next_id: AtomicU64,
-    alive: Arc<AtomicBool>,
-    close: Box<dyn Fn() + Send + Sync>,
+    close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub version: String,
+}
+
+/// What the threads of one connection share.
+struct Line {
+    waiting: Mutex<HashMap<u64, mpsc::UnboundedSender<Frame>>>,
+    /// Why the connection has ended.
+    ended: Mutex<Option<&'static str>>,
+    /// When something came from the guest for the last time.
+    heard: Mutex<Instant>,
+}
+
+impl Line {
+    /// Nobody gets an answer any more. The first reason counts.
+    fn end(&self, why: &'static str) {
+        self.ended.lock().unwrap().get_or_insert(why);
+        self.waiting.lock().unwrap().clear();
+    }
+
+    fn why_ended(&self) -> Option<&'static str> {
+        *self.ended.lock().unwrap()
+    }
+
+    fn wait_for(&self, id: u64) -> Result<mpsc::UnboundedReceiver<Frame>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        // Under the lock, so that `end` either sees the entry or has already set the reason.
+        let mut waiting = self.waiting.lock().unwrap();
+        if let Some(why) = self.why_ended() {
+            bail!(why);
+        }
+        waiting.insert(id, tx);
+        Ok(rx)
+    }
+
+    /// Hands out what comes from the guest until the connection ends. Returns why it did.
+    fn read(&self, mut from: impl Read, nonce: u64, hello: oneshot::Sender<(u32, String)>) -> &'static str {
+        let mut decoder = Decoder::default();
+        let mut buffer = vec![0; 256 * 1024];
+        let mut hello = Some(hello);
+        loop {
+            match from.read(&mut buffer) {
+                Ok(0) | Err(_) => return "the connection to the helper broke",
+                Ok(n) => decoder.push(&buffer[..n]),
+            }
+            *self.heard.lock().unwrap() = Instant::now();
+            while let Some(frame) = decoder.next_frame() {
+                let id = match &frame {
+                    Frame::Hello { protocol, version, nonce: echoed } if *echoed == nonce => {
+                        if let Some(hello) = hello.take() {
+                            let _ = hello.send((*protocol, version.clone()));
+                        }
+                        continue;
+                    }
+                    Frame::Hello { nonce: 0, .. } if hello.is_none() => {
+                        return "the helper was started anew, and what it was doing for this call is lost";
+                    }
+                    Frame::Reply { id, .. } | Frame::Failed { id, .. } | Frame::Data { id, .. } => *id,
+                    _ => continue,
+                };
+                let mut waiting = self.waiting.lock().unwrap();
+                let last = matches!(frame, Frame::Reply { .. } | Frame::Failed { .. });
+                if let Some(to) = waiting.get(&id) {
+                    let _ = to.send(frame);
+                }
+                if last {
+                    waiting.remove(&id);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        (self.close)();
+        self.hang_up("nobody uses the connection to the helper any more");
     }
 }
 
@@ -36,69 +105,34 @@ impl Helper {
     /// Says hello until the helper answers. The port exists before the helper runs, so an
     /// open channel alone means nothing.
     pub async fn connect(io: ChannelIo, patience: Duration) -> Result<Arc<Self>> {
-        let ChannelIo { mut reader, mut writer, close } = io;
-        let waiting: Waiting = Arc::default();
-        let alive = Arc::new(AtomicBool::new(true));
+        let ChannelIo { reader, mut writer, close } = io;
+        let line =
+            Arc::new(Line { waiting: Mutex::default(), ended: Mutex::default(), heard: Mutex::new(Instant::now()) });
         let nonce = random();
-        let (hello_tx, hello_rx) = oneshot::channel();
+        let (hello_tx, mut hello_rx) = oneshot::channel();
 
         let (outgoing, mut queue) = mpsc::channel::<Vec<u8>>(16);
-        let writing = alive.clone();
+        let writing = line.clone();
         std::thread::spawn(move || {
             while let Some(bytes) = queue.blocking_recv() {
                 if writer.write_all(&bytes).is_err() {
-                    writing.store(false, Ordering::Release);
+                    writing.end("the connection to the helper broke");
                     break;
                 }
             }
         });
-
-        let (reading, pending) = (alive.clone(), waiting.clone());
-        std::thread::spawn(move || {
-            let mut decoder = Decoder::default();
-            let mut buffer = vec![0; 256 * 1024];
-            let mut hello = Some(hello_tx);
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => decoder.push(&buffer[..n]),
-                }
-                while let Some(frame) = decoder.next_frame() {
-                    let id = match &frame {
-                        Frame::Hello { protocol, version, nonce: echoed } if *echoed == nonce => {
-                            if let Some(hello) = hello.take() {
-                                let _ = hello.send((*protocol, version.clone()));
-                            }
-                            continue;
-                        }
-                        Frame::Reply { id, .. } | Frame::Failed { id, .. } | Frame::Data { id, .. } => *id,
-                        _ => continue,
-                    };
-                    let mut waiting = pending.lock().unwrap();
-                    let last = matches!(frame, Frame::Reply { .. } | Frame::Failed { .. });
-                    if let Some(to) = waiting.get(&id) {
-                        let _ = to.send(frame);
-                    }
-                    if last {
-                        waiting.remove(&id);
-                    }
-                }
-            }
-            reading.store(false, Ordering::Release);
-            pending.lock().unwrap().clear();
-        });
+        let reading = line.clone();
+        std::thread::spawn(move || reading.end(reading.read(reader, nonce, hello_tx)));
 
         let mut link = Self {
             outgoing,
-            waiting,
+            line,
             // Answers to an earlier connection may still arrive; their numbers must not match.
             next_id: AtomicU64::new(random() >> 1),
-            alive,
-            close,
+            close: Mutex::new(Some(close)),
             version: String::new(),
         };
         let deadline = Instant::now() + patience;
-        let mut hello_rx = hello_rx;
         loop {
             let hello = Frame::Hello { protocol: PROTOCOL, version: VERSION.into(), nonce };
             // The queue only fills up while nobody reads the port.
@@ -109,7 +143,9 @@ impl Helper {
                         bail!("the helper speaks protocol {protocol}, this program {PROTOCOL}");
                     }
                     link.version = version;
-                    return Ok(Arc::new(link));
+                    let link = Arc::new(link);
+                    tokio::spawn(watch(Arc::downgrade(&link)));
+                    return Ok(link);
                 }
                 Ok(Err(_)) => bail!("the channel to the helper was closed"),
                 Err(_) if Instant::now() > deadline => bail!("the helper does not answer"),
@@ -119,7 +155,26 @@ impl Helper {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.line.why_ended().is_none()
+    }
+
+    /// Ends the connection, also for everybody who still uses it. Does not wait for long,
+    /// because closing can take as long as the guest hangs.
+    pub async fn close(&self) {
+        if let Some(closed) = self.hang_up("the connection to the helper was closed") {
+            let _ = tokio::time::timeout(Duration::from_secs(3), closed).await;
+        }
+    }
+
+    fn hang_up(&self, why: &'static str) -> Option<oneshot::Receiver<()>> {
+        self.line.end(why);
+        let close = self.close.lock().unwrap().take()?;
+        let (done, closed) = oneshot::channel();
+        std::thread::spawn(move || {
+            close();
+            let _ = done.send(());
+        });
+        Some(closed)
     }
 
     /// One question, one answer.
@@ -134,19 +189,47 @@ impl Helper {
 
     /// A request with bytes in one or both directions.
     pub async fn open(self: &Arc<Self>, op: Op) -> Result<Exchange> {
-        if !self.is_alive() {
-            bail!("the connection to the helper is gone");
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.waiting.lock().unwrap().insert(id, tx);
-        let exchange = Exchange { id, rx, link: self.clone(), done: false };
+        let id = self.new_id();
+        let exchange = Exchange { id, rx: self.line.wait_for(id)?, link: self.clone(), done: false };
         self.send(&Frame::Request { id, op }).await?;
         Ok(exchange)
     }
 
+    fn new_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     async fn send(&self, frame: &Frame) -> Result<()> {
-        self.outgoing.send(encode(frame)).await.map_err(|_| anyhow!("the connection to the helper is gone"))
+        self.outgoing.send(encode(frame)).await.map_err(|_| self.broken())
+    }
+
+    fn broken(&self) -> anyhow::Error {
+        anyhow!(self.line.why_ended().unwrap_or("the connection to the helper broke"))
+    }
+}
+
+/// A guest that hangs or has crashed closes no connection, and whoever waits for an answer
+/// would do so for ever. So a helper that says nothing is asked something that costs nothing.
+async fn watch(link: Weak<Helper>) {
+    let mut asked: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let Some(link) = link.upgrade().filter(|l| l.is_alive()) else { return };
+        let heard = *link.line.heard.lock().unwrap();
+        asked = asked.filter(|at| *at > heard);
+        match asked {
+            Some(at) if at.elapsed() > SILENCE => {
+                link.hang_up("the helper does not answer any more. Take a screenshot to see the state of the guest");
+                return;
+            }
+            Some(_) => {}
+            None if heard.elapsed() > Duration::from_secs(5) && !link.line.waiting.lock().unwrap().is_empty() => {
+                // A queue that is full because the guest does not read counts as asked as well.
+                let _ = link.outgoing.try_send(encode(&Frame::Request { id: link.new_id(), op: Op::JobList }));
+                asked = Some(Instant::now());
+            }
+            None => {}
+        }
     }
 }
 
@@ -167,6 +250,18 @@ pub struct Exchange {
 impl Exchange {
     pub async fn next(&mut self) -> Result<Event> {
         let frame = self.rx.recv().await;
+        self.event(frame)
+    }
+
+    /// What has already arrived, for a sender that wants to know whether to go on.
+    pub fn arrived(&mut self) -> Result<Option<Event>> {
+        match self.rx.try_recv() {
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            frame => self.event(frame.ok()).map(Some),
+        }
+    }
+
+    fn event(&mut self, frame: Option<Frame>) -> Result<Event> {
         match frame {
             Some(Frame::Data { end: true, bytes, .. }) if bytes.is_empty() => Ok(Event::End),
             Some(Frame::Data { bytes, .. }) => Ok(Event::Bytes(bytes)),
@@ -183,7 +278,7 @@ impl Exchange {
             }
             _ => {
                 self.done = true;
-                bail!("the connection to the helper broke")
+                Err(self.link.broken())
             }
         }
     }
@@ -202,7 +297,7 @@ impl Exchange {
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        self.link.waiting.lock().unwrap().remove(&self.id);
+        self.link.line.waiting.lock().unwrap().remove(&self.id);
         if !self.done {
             let _ = self.link.outgoing.try_send(encode(&Frame::Cancel { id: self.id }));
         }

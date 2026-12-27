@@ -1,0 +1,45 @@
+<!-- vm.sh fills in the words between @ signs. The UEFI variant has the machine, firmware, disk
+     and network card of a usual Windows 11 guest. -->
+<domain type='kvm'>
+  <name>@NAME@</name>
+  <memory unit='MiB'>384</memory>
+  <vcpu>2</vcpu>
+  @OS@
+  <features><acpi/><apic/><vmport state='off'/>@SMM@</features>
+  <cpu mode='host-passthrough' migratable='on'/>
+  <clock offset='utc'/>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='@DIR@/@NAME@.qcow2'/>
+      <target dev='@DISK@' bus='@BUS@'/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='@DIR@/seed.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+    </disk>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='raw'/>
+      <source file='@DIR@/seed.iso'/>
+      <target dev='vdc' bus='virtio'/>
+      <readonly/>
+    </disk>
+    <controller type='usb' model='qemu-xhci' ports='15'/>
+    <controller type='virtio-serial'/>
+    <interface type='user'>
+      <backend type='passt'/>
+      <model type='@CARD@'/>
+      <portForward proto='tcp' address='127.0.0.1'><range start='@PORT@' to='22'/></portForward>
+    </interface>
+    <serial type='file'><source path='@DIR@/@NAME@.log'/></serial>
+    <channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>
+    <channel type='unix'><target type='virtio' name='org.qemu-mcp.helper.0'/></channel>
+    <input type='tablet' bus='usb'/>
+    <graphics type='spice'><listen type='socket'/><gl enable='no'/></graphics>
+    <video><model type='virtio' heads='1' primary='yes'/></video>
+    <memballoon model='virtio'/>
+  </devices>
+</domain>

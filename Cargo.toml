@@ -1,7 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/qemu-mcp-proto", "crates/qemu-mcp-core", "crates/qemu-mcp", "crates/qemu-mcp-guest"]
-# The guest helper is a Windows program: `make guest` builds it.
+members = [
+    "crates/qemu-mcp-proto",
+    "crates/qemu-mcp-core",
+    "crates/qemu-mcp",
+    "crates/qemu-mcp-guest",
+    "tests/linux-vm/helper",
+]
+# The guest helper is a Windows program: `make guest` builds it. The one for the tests is
+# built by tests/linux-vm/vm.sh.
 default-members = ["crates/qemu-mcp-proto", "crates/qemu-mcp-core", "crates/qemu-mcp"]
 
 [workspace.package]

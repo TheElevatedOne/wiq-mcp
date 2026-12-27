@@ -11,7 +11,8 @@ pub const MAX_PAYLOAD: usize = 1 << 20;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Frame {
-    /// Sent by the host after opening the port and answered with the same nonce.
+    /// Sent by the host after opening the port and answered with the same nonce. A helper that
+    /// starts sends one with the nonce 0, so that the host does not wait for its predecessor.
     Hello {
         protocol: u32,
         version: String,
@@ -86,7 +87,10 @@ impl Decoder {
             }
             let end = PREFIX + header + payload;
             if self.buffer.len() < end {
-                return None;
+                // The rest may never come, if the host went away in the middle of this frame.
+                let greeting = self.greeting_at_the_end()?;
+                self.buffer.drain(..greeting);
+                continue;
             }
             match serde_json::from_slice::<Frame>(&self.buffer[PREFIX..PREFIX + header]) {
                 Ok(mut frame) => {
@@ -101,6 +105,19 @@ impl Decoder {
                 }
             }
         }
+    }
+
+    /// Where a complete [`Frame::Hello`] starts with which the buffer ends. A new host sends
+    /// nothing else until it has an answer, so what is in front of it belongs to an old one.
+    fn greeting_at_the_end(&self) -> Option<usize> {
+        const LONGEST: usize = 256;
+        let first = self.buffer.len().saturating_sub(LONGEST).max(1);
+        (first..self.buffer.len()).rev().find(|&at| {
+            let rest = &self.buffer[at..];
+            rest.starts_with(&MAGIC)
+                && rest.len() > PREFIX
+                && matches!(serde_json::from_slice(&rest[PREFIX..]), Ok(Frame::Hello { .. }))
+        })
     }
 
     /// Position of the magic word, or of a tail that may become one.
@@ -136,6 +153,22 @@ mod tests {
             }
         }
         assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn a_new_host_is_heard_in_the_middle_of_an_old_message() {
+        let hello = |nonce| encode(&Frame::Hello { protocol: 1, version: "1.2.3".into(), nonce });
+        let mut decoder = Decoder::default();
+        decoder.push(&encode(&data(1, &[7; 5000]))[..3000]);
+        assert!(decoder.next_frame().is_none());
+        // It repeats itself until it gets an answer, and may be cut anywhere as well.
+        decoder.push(&hello(1));
+        decoder.push(&hello(2)[..20]);
+        assert!(decoder.next_frame().is_none());
+        decoder.push(&hello(2)[20..]);
+        assert!(matches!(decoder.next_frame(), Some(Frame::Hello { nonce: 2, .. })));
+        decoder.push(&encode(&data(2, b"new")));
+        assert!(matches!(decoder.next_frame(), Some(Frame::Data { id: 2, .. })));
     }
 
     #[test]
