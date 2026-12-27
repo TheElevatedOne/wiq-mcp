@@ -22,10 +22,10 @@ text says. Never cut the power or discard a saved state to get out of a problem.
 | --- | --- | --- |
 | Output of a command, services, registry, event log | `run` | typing into a terminal window |
 | A program on the desktop | `launch` | `run` with Start-Process |
-| Press, type or read in a window | `ui_tree`, then `ui_act` | guessed clicks |
+| Press, type or read in a window | `ui_tree`, then `ui_act`. If nothing happens: `ui_act` with `click` | guessed clicks |
 | A window that draws its controls itself | `find_text`, then `mouse` | long lists of screenshots |
 | Pages of a WebView2 or Electron app | `launch` with `devtools_port`, then `devtools` | clicking |
-| An admin prompt or the lock screen | `keyboard` with `via: host` | `ui_act`, it cannot see them |
+| An admin prompt or the lock screen | `screenshot`, then `mouse`, or `keyboard` with `via: host` | `ui_act`, it cannot see them |
 | To know when something is done | `wait_for` | a loop of screenshots |
 | Files in or out | `file_push`, `file_pull` | clipboard, network shares |
 
@@ -53,15 +53,33 @@ Never accept a firmware update and never start a calibration. If the app insists
 1. `vm_checkpoint` create. For unknown programs also `vm_network` off.
 2. `state_diff` take `before`.
 3. `software` install or `install_file`.
-4. `state_diff` compare. For behaviour over time: `capture` with `files_registry` or `network`.
+4. `state_diff` compare. For behaviour over time: `capture` with `files_registry` or `network`. The answer to its stop
+   lists what each program changed, and the servers it talked to.
 5. Uninstall, or ask the user to go back to the checkpoint. Restoring one needs their consent.
 
 ## Recipe: reverse engineering
 
 - Static work belongs on Linux: `file_pull` the program and use Ghidra or ILSpy there.
-- Dynamic work belongs in the VM: `software` install `x64dbg.x64dbg` or `Microsoft.WinDbg`. A server for a debugger
-  runs in the guest with `guest_mcp`, and `forward` reaches one that listens on a port.
+- Dynamic work belongs in the VM: `software` install `x64dbg.x64dbg` or `Microsoft.WinDbg`. A stdio MCP server for a
+  debugger runs in the guest with `guest_mcp`, and `forward` reaches one that listens on a port.
 - `processes` shows command lines; `run` with `(Get-Process -Id 1234).Modules` shows the loaded files.
+
+WinDbg needs no window. This stops at a function of a DLL and prints two registers and the callers (`run` as `user`):
+
+```powershell
+$script = @'
+sxe ld:Vendor
+g
+bp Vendor!DllGetClassObject
+g
+r rcx, rdx
+k 3
+q
+'@
+$script | Set-Content $env:TEMP\stop.txt
+cdbX64.exe -cf $env:TEMP\stop.txt rundll32.exe '"C:\Program Files\Vendor\Vendor.dll",DllGetClassObject' |
+    Select-String NatVis -NotMatch | Select-Object -Last 20
+```
 
 ## Recipe: testing your own Windows build
 

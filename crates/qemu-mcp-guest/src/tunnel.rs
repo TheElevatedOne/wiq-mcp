@@ -2,75 +2,74 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::os::windows::io::AsRawHandle;
+use std::process::Stdio;
+use std::sync::Arc;
 
+use windows::Win32::Foundation::HANDLE;
+
+use crate::environment;
+use crate::group::Group;
+use crate::jobs::quiet;
 use crate::session::{Answer, ByteSender, Call, fault, fault_with, value};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 pub fn tcp(call: &Call, port: u16) -> Answer {
-    let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
-        fault_with(format!("nothing listens on port {port} of the guest: {e}"), "is the program running?")
-    })?;
+    // Some programs only listen on the IPv6 address.
+    let stream =
+        TcpStream::connect(("127.0.0.1", port)).or_else(|e| TcpStream::connect(("::1", port)).map_err(|_| e)).map_err(
+            |e| fault_with(format!("nothing listens on port {port} of the guest: {e}"), "is the program running?"),
+        )?;
     let _ = stream.set_nodelay(true);
-    let reading = stream.try_clone().map_err(fault)?;
+    let (reading, closing) = (stream.try_clone().map_err(fault)?, stream.try_clone().map_err(fault)?);
+    call.on_cancel(move || drop(closing.shutdown(Shutdown::Both)));
     let sender = call.sender();
     let from_guest = std::thread::spawn(move || copy(reading, &sender));
-    pump(call, &stream, || from_guest.is_finished());
+    feed(call, &stream);
     let _ = stream.shutdown(Shutdown::Write);
-    // The other side may still answer after the host has said everything.
-    while !from_guest.is_finished() && !call.is_cancelled() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = stream.shutdown(Shutdown::Both);
+    // The program may still answer after the host has said everything.
+    let _ = from_guest.join();
     value(())
 }
 
 pub fn pipe(call: &Call, program: &str, args: &[String], cwd: Option<&str>) -> Answer {
-    let mut command = Command::new(program);
-    command
-        .args(args)
+    let group = Arc::new(Group::new(true).map_err(fault)?);
+    environment::refresh();
+    let mut child = quiet(program, args, cwd)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    let mut child = command.spawn().map_err(|e| fault(format!("could not start {program}: {e}")))?;
+        .spawn()
+        .map_err(|e| fault(format!("could not start {program}: {e}")))?;
+    group.add(HANDLE(child.as_raw_handle()));
+    let ending = group.clone();
+    call.on_cancel(move || ending.end());
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(fault("the program has no input or output"));
     };
     let sender = call.sender();
     let from_guest = std::thread::spawn(move || copy(stdout, &sender));
-    pump(call, stdin, || from_guest.is_finished());
-    let _ = child.kill();
+    feed(call, stdin);
+    // Many programs only answer when their input has ended.
+    let _ = from_guest.join();
     value(child.wait().ok().and_then(|s| s.code()))
 }
 
-/// Everything that comes from the host goes to `to`, until one of the sides ends.
-fn pump(call: &Call, mut to: impl Write, over: impl Fn() -> bool) {
-    while !over() && !call.is_cancelled() {
-        match call.incoming.recv_timeout(Duration::from_millis(250)) {
-            Ok(bytes) => {
-                if to.write_all(&bytes).and_then(|()| to.flush()).is_err() {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+/// Everything that comes from the host goes to the program, until one of them ends.
+fn feed(call: &Call, mut to: impl Write) {
+    while let Some(bytes) = call.next_bytes() {
+        if to.write_all(&bytes).and_then(|()| to.flush()).is_err() {
+            return;
         }
     }
 }
 
+/// Everything that comes from the program goes to the host.
 fn copy(mut from: impl Read, to: &ByteSender) {
     let mut buffer = vec![0; 64 * 1024];
-    while let Ok(n) = from.read(&mut buffer) {
-        if n == 0 || to.send(&buffer[..n]).is_err() {
-            return;
+    while let Ok(n @ 1..) = from.read(&mut buffer) {
+        if to.send(&buffer[..n]).is_err() {
+            break;
         }
     }
+    to.end_input();
 }

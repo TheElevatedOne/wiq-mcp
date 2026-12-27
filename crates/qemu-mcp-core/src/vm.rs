@@ -81,8 +81,8 @@ pub struct VmState {
     pub save_failed: Option<(Instant, String)>,
     /// Sessions that get an `after_save` at the end of this run.
     hooked: Vec<Session>,
-    /// The session that had the VM last, and what became of the VM.
-    farewell: Option<(String, String)>,
+    /// Sessions that had the VM before, and how that ended.
+    farewells: BTreeMap<String, String>,
     /// The last trouble that went to the journal, so that it is not repeated every tick.
     trouble: String,
     pub usb: Vec<Attachment>,
@@ -127,6 +127,22 @@ struct Saved {
     /// The config the VM was started with, for a daemon that finds another one.
     #[serde(default)]
     config: String,
+}
+
+/// A VM that an earlier daemon has left running.
+pub struct Left {
+    pub name: String,
+    pub config: String,
+}
+
+pub fn left_behind() -> Vec<Left> {
+    let Ok(files) = std::fs::read_dir(crate::runtime_dir()) else { return Vec::new() };
+    let left = files.flatten().filter_map(|file| {
+        let name = file.file_name().to_str()?.strip_suffix(".json")?.to_owned();
+        let saved: Saved = serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok()?;
+        Some(Left { name, config: saved.config })
+    });
+    left.collect()
 }
 
 /// Keeps tools out of a VM that is being saved.
@@ -177,7 +193,7 @@ impl Vm {
                 gone_since: None,
                 save_failed: None,
                 hooked: Vec::new(),
-                farewell: None,
+                farewells: BTreeMap::new(),
                 trouble: String::new(),
                 usb: Vec::new(),
                 events: Vec::new(),
@@ -315,13 +331,13 @@ impl Vm {
                 state.last_used = Instant::now();
                 Ok(())
             }
-            Some(_) => Err(self.taken(&state)),
-            None => Err(match &state.farewell {
-                Some((id, text)) if *id == session.id => hinted(
+            Some(_) => Err(self.taken(&state, session)),
+            None => Err(match state.farewells.get(&session.id) {
+                Some(text) => hinted(
                     format!("this session does not use {} any more. {text}", self.name),
                     "call vm_start to go on",
                 ),
-                _ => hinted(format!("this session does not use {} yet", self.name), "call vm_start first"),
+                None => hinted(format!("this session does not use {} yet", self.name), "call vm_start first"),
             }),
         }
     }
@@ -330,12 +346,36 @@ impl Vm {
     fn check_free(&self, session: &Session) -> Result<()> {
         let state = self.state();
         match &state.holder {
-            Some(holder) if holder.session.id != session.id => Err(self.taken(&state)),
+            Some(holder) if holder.session.id != session.id => Err(self.taken(&state, session)),
             _ => Ok(()),
         }
     }
 
-    fn taken(&self, state: &VmState) -> anyhow::Error {
+    /// The other session that has the VM.
+    pub fn other_holder(&self, session: &Session) -> Option<Holder> {
+        self.state().holder.clone().filter(|h| h.session.id != session.id)
+    }
+
+    /// The user takes the VM from the session that has it.
+    pub fn take_from(&self, holder: &Holder, session: &Session) -> Result<()> {
+        {
+            let mut state = self.state();
+            if state.holder.as_ref().is_none_or(|h| h.session.id != holder.session.id || h.since != holder.since) {
+                bail!("{} has changed hands since the question was asked", self.name);
+            }
+            let text = "The user has taken it over in a terminal.".into();
+            state.farewells.insert(holder.session.id.clone(), text);
+            let purpose = "taken over in a terminal".into();
+            state.holder = Some(Holder { session: session.clone(), purpose, since: chrono::Utc::now().timestamp() });
+            state.last_used = Instant::now();
+            state.gone_since = None;
+            state.views.clear();
+        }
+        self.remember();
+        Ok(())
+    }
+
+    fn taken(&self, state: &VmState, caller: &Session) -> anyhow::Error {
         let Some(holder) = &state.holder else { return anyhow::anyhow!("{} is not free", self.name) };
         let minutes = (chrono::Utc::now().timestamp() - holder.since) / 60;
         let purpose = if holder.purpose.is_empty() { "no purpose given" } else { &holder.purpose };
@@ -345,6 +385,12 @@ impl Vm {
                 format!("{text}. That session has ended {} s ago", gone.elapsed().as_secs()),
                 format!("wait: the VM is saved {} s after the end of a session and free then", GRACE.as_secs()),
             ),
+            None if caller.person => {
+                hinted(text, "wait for it, or end its use with `qemu-mcp vm save`, which asks you first")
+            }
+            None if holder.session.is_terminal() => {
+                hinted(text, "ask the user, who works with it in a terminal, or do other work first")
+            }
             None => hinted(
                 text,
                 "ask that session to finish and call vm_save (SendMessage reaches it), or do other work first",
@@ -366,11 +412,12 @@ impl Vm {
             None => {
                 state.events.clear();
                 state.views.clear();
+                let purpose = if purpose.is_empty() && !session.lasting { "used from a terminal" } else { purpose };
                 Holder { session, purpose: purpose.to_owned(), since: chrono::Utc::now().timestamp() }
             }
         };
+        state.farewells.remove(&holder.session.id);
         state.holder = Some(holder);
-        state.farewell = None;
         state.last_used = Instant::now();
         state.gone_since = None;
         Ok(())
@@ -588,6 +635,7 @@ impl Vm {
             lines.push(self.after_failed_start(saved, e).await?);
         }
         drop(room);
+        self.drop_outdated_state().await;
         if let Err(e) = self.is_our_run().await {
             eprintln!("{}: the number of this run is not known yet: {e:#}", self.name);
         }
@@ -628,7 +676,7 @@ impl Vm {
             Power::Off { saved: true } => hinted(
                 format!("{} could not continue from its saved state: {error:#}", self.name),
                 "the saved state was kept. Report this to the user; only they decide whether to discard it \
-                 (vm_power with action discard_saved_state) and boot Windows anew",
+                 (vm_power with action discard_saved_state) and boot the VM anew",
             ),
             Power::Off { saved: false } if saved => error.context(format!(
                 "{} could not be started, and the hypervisor has dropped its saved state as unusable",
@@ -678,7 +726,12 @@ impl Vm {
         let deadline = Instant::now() + self.config.start_timeout(resumed);
         let channel = self.config.channel();
         progress("Waiting for the guest".into());
+        // Before `setup` nobody inside could answer.
+        let deaf = channel == Channel::Helper && !self.has_helper_port().await;
         let ready = loop {
+            if deaf {
+                break false;
+            }
             let ready = match channel {
                 // Nobody inside answers, so the first picture has to do.
                 Channel::None => on(&self.backend, |b| b.screenshot()).await.is_ok_and(|p| !is_blank(&p)),
@@ -696,7 +749,11 @@ impl Vm {
             return Ok(lines);
         }
         if !ready {
-            let doctor = format!("`qemu-mcp doctor {}` names what is missing", self.name);
+            let doctor = if deaf {
+                format!("run `qemu-mcp setup {}` once", self.name)
+            } else {
+                format!("`qemu-mcp doctor {}` names what is missing", self.name)
+            };
             lines.push(format!("The guest does not answer. Only screenshot, mouse and keyboard work; {doctor}."));
             return Ok(lines);
         }
@@ -713,6 +770,12 @@ impl Vm {
             }
         }
         Ok(lines)
+    }
+
+    /// Whether the running VM has the device through which the helper talks. Yes in doubt.
+    async fn has_helper_port(&self) -> bool {
+        let ports = on(&self.backend, |b| b.libvirt().map(|l| l.channels(false)).transpose()).await;
+        !matches!(ports, Ok(Some(ports)) if ports.iter().all(|p| p != qemu_mcp_proto::PORT_NAME))
     }
 
     /// Sends a newer helper into the guest. Returns whether it did.
@@ -774,13 +837,23 @@ impl Vm {
         {
             let state = self.state();
             if state.holder.is_none() && state.ours.is_none() {
-                return Ok(vec![match &state.farewell {
-                    Some((id, text)) if *id == session.id => text.clone(),
-                    _ => format!("{} is not in use by this program, so there is nothing to save.", self.name),
-                }]);
+                let nothing = || format!("{} is not in use by this program, so there is nothing to save.", self.name);
+                return Ok(vec![state.farewells.get(&session.id).cloned().unwrap_or_else(nothing)]);
             }
         }
         self.end(progress).await
+    }
+
+    /// The user logs out. Later nobody would save the VM.
+    pub async fn save_for_good(self: &Arc<Self>) {
+        let _guard = self.lifecycle.lock().await;
+        if self.state().ours.is_none() {
+            return;
+        }
+        match self.end(&quiet()).await {
+            Ok(lines) => eprintln!("{}: {}", self.name, lines.join(" ")),
+            Err(e) => eprintln!("{}: {e:#}", self.name),
+        }
     }
 
     /// With `lifecycle` held.
@@ -821,12 +894,23 @@ impl Vm {
             Err(e) => {
                 let still_runs = !matches!(on(&self.backend, |b| b.power()).await, Ok(Power::Off { .. }));
                 if still_runs {
+                    self.drop_outdated_state().await;
                     self.state().save_failed = Some((Instant::now(), format!("{e:#}")));
                 } else {
                     self.finish(format!("{} ended while it was being saved: {e:#}", self.name)).await;
                 }
                 Err(self.save_error(e, still_runs, &lines))
             }
+        }
+    }
+
+    /// A VM that runs has changed its disk since the moment for which a saved state was written.
+    /// If the hypervisor was interrupted and has left one, using it later would destroy the disk.
+    async fn drop_outdated_state(&self) {
+        match on(&self.backend, |b| b.drop_outdated_state()).await {
+            Ok(false) => {}
+            Ok(true) => eprintln!("{}: deleted a saved state from before the present run", self.name),
+            Err(e) => eprintln!("{}: cannot tell whether there is an outdated saved state: {e:#}", self.name),
         }
     }
 
@@ -889,7 +973,9 @@ impl Vm {
         self.forget_run().await;
         {
             let mut state = self.state();
-            state.farewell = state.holder.take().map(|h| (h.session.id, farewell));
+            if let Some(holder) = state.holder.take() {
+                state.farewells.insert(holder.session.id, farewell);
+            }
             state.events.clear();
         }
         self.release();
@@ -1035,24 +1121,32 @@ impl Vm {
     pub async fn restore(self: &Arc<Self>, session: &Session, name: &str, progress: &Progress) -> Result<Vec<String>> {
         let _guard = self.lifecycle.lock().await;
         self.check_holder(session)?;
+        let closing = self.close();
         let power = on(&self.backend, |b| b.power()).await?;
+        let mut lines = vec![format!("{} is back at the checkpoint {name}.", self.name)];
         // What it has changed is thrown away, so do not wait long for the guest.
-        self.wind_down(&power, Duration::from_secs(20), progress).await;
-        self.state().jobs.clear();
+        lines.extend(self.wind_down(&power, Duration::from_secs(20), progress).await);
+        {
+            let mut state = self.state();
+            state.jobs.clear();
+            // It becomes a new process with another number. As with a start, this is written
+            // down before: if the daemon dies now, the next one must not take it for a stranger.
+            state.ours = state.ours.take().map(|_| String::new());
+        }
+        self.remember();
         progress("Going back to the checkpoint".into());
         let id = name.to_owned();
         let notes = on(&self.backend, move |b| {
             b.libvirt().context("checkpoints need backend = \"libvirt\"")?.checkpoint_restore(&id)
         })
-        .await?;
-        if self.state().ours.is_some() {
-            // It is a new process with another number.
-            let run = on(&self.backend, |b| b.run_id()).await.ok().flatten();
-            self.state().ours = Some(run.unwrap_or_default());
+        .await;
+        if let Err(e) = self.is_our_run().await {
+            eprintln!("{}: the number of this run is not known yet: {e:#}", self.name);
         }
-        self.remember();
-        let mut lines = vec![format!("{} is back at the checkpoint {name}.", self.name)];
-        lines.extend(notes);
+        lines.extend(notes.with_context(|| format!("{} did not go back to the checkpoint {name}", self.name))?);
+        // If the VM was off with a saved state, that state belongs to a disk that is gone now.
+        self.drop_outdated_state().await;
+        drop(closing);
         lines.extend(self.wait_until_usable(true, progress).await?);
         self.state().last_used = Instant::now();
         Ok(lines)
@@ -1141,12 +1235,13 @@ impl Vm {
             return;
         }
         self.report(format!("ending the use, because {reason}"));
+        let holder = self.state().holder.as_ref().map(|h| h.session.id.clone());
         match self.end(&quiet()).await {
             Ok(lines) => {
                 eprintln!("{}: {}", self.name, lines.join(" "));
                 let mut state = self.state();
-                if let Some((_, text)) = &mut state.farewell {
-                    *text = format!("{text} That happened because {reason}.");
+                if let Some(text) = holder.and_then(|id| state.farewells.get_mut(&id)) {
+                    text.push_str(&format!(" That happened because {reason}."));
                 }
             }
             Err(e) => self.report(format!("{e:#}")),
@@ -1214,7 +1309,8 @@ impl Vm {
         if state.save_failed.as_ref().is_some_and(|(at, _)| at.elapsed() < RETRY) {
             return None;
         }
-        if state.gone_since.is_some_and(|t| t.elapsed() > GRACE) {
+        // The user may have watched or a call have gone on after the end of the session.
+        if state.gone_since.is_some_and(|t| t.elapsed() > GRACE) && state.last_used.elapsed() > GRACE {
             return Some("its session has ended".into());
         }
         let defaults = &self.global.defaults;
@@ -1270,6 +1366,13 @@ mod tests {
 
     fn ago(minutes: u64) -> Instant {
         Instant::now().checked_sub(Duration::from_secs(minutes * 60)).unwrap()
+    }
+
+    /// The session has ended, and nothing has happened since.
+    fn gone(vm: &Vm, minutes: u64) {
+        let mut state = vm.state();
+        state.gone_since = Some(ago(minutes));
+        state.last_used = ago(minutes);
     }
 
     /// A hook that writes a line into a file, and what has been written.
@@ -1348,6 +1451,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_user_can_take_the_vm_from_a_session() {
+        let fake = Fake::saved();
+        let vm = started("taken-over", &fake, "").await;
+        let (a, b, user) = (session("a", true), session("b", true), session("terminal-1", false));
+        let holder = vm.other_holder(&user).unwrap();
+        vm.take_from(&holder, &user).unwrap();
+        // The answer to a question that is out of date counts for nothing.
+        assert!(vm.take_from(&holder, &b).unwrap_err().to_string().contains("changed hands"));
+        assert!(vm.check_holder(&a).unwrap_err().to_string().contains("in use by terminal-1 in "));
+        vm.save(&user, &quiet()).await.unwrap();
+        assert!(fake.state().saved);
+        let told = |s| vm.check_holder(s).unwrap_err().to_string();
+        assert!(told(&a).contains("The user has taken it over in a terminal"));
+        assert!(told(&user).contains("was saved") && told(&b).contains("does not use taken-over yet"));
+    }
+
+    #[tokio::test]
+    async fn after_a_restore_that_fails_the_vm_is_still_ours() {
+        let fake = Fake::saved();
+        let vm = started("restore", &fake, "").await;
+        plug_in(&vm, &fake);
+        let a = session("a", true);
+        // The fake machine has no checkpoints.
+        let error = vm.restore(&a, "before", &quiet()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("did not go back to the checkpoint before"));
+        assert_eq!(vm.state().ours.as_deref(), Some("1"));
+        vm.check_holder(&a).unwrap();
+        vm.save(&a, &quiet()).await.unwrap();
+        assert!(fake.state().saved && fake.state().usb.is_empty());
+    }
+
+    #[tokio::test]
     async fn the_command_line_and_the_server_of_a_session_are_one_holder() {
         let fake = Fake::saved();
         let vm = vm("two-parts", &fake, "");
@@ -1388,9 +1523,15 @@ mod tests {
         vm.tick(GONE).await;
         vm.tick(THERE).await;
         assert!(fake.state().on && vm.state().gone_since.is_none());
-        // It does not come back.
-        vm.state().gone_since = Instant::now().checked_sub(Duration::from_secs(61));
+        // It does not come back, but the user is watching, and has a minute after that too.
         plug_in(&vm, &fake);
+        gone(&vm, 2);
+        fake.state().viewer = true;
+        vm.tick(GONE).await;
+        fake.state().viewer = false;
+        vm.tick(GONE).await;
+        assert!(fake.state().on);
+        vm.state().last_used = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         vm.tick(GONE).await;
         assert!(fake.state().saved && !vm.in_use());
         assert_eq!(fake.calls(), ["start", "usb_attach", "usb_detach", "save"]);
@@ -1554,7 +1695,7 @@ mod tests {
         assert!(vm.state().holder.is_none(), "it is free again");
         let lines = vm.start(&session("b", true), "", &quiet()).await.unwrap().join(" ");
         assert!(lines.contains("somebody else started it"), "{lines}");
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         vm.start(&session("c", true), "", &quiet()).await.unwrap();
         let lines = vm.save(&session("c", true), &quiet()).await.unwrap().join(" ");
@@ -1579,13 +1720,29 @@ mod tests {
         vm.check_holder(&session("a", true)).unwrap();
 
         // Not every few seconds: each attempt writes gigabytes.
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         assert_eq!(fake.calls().iter().filter(|c| *c == "save").count(), 1);
         vm.state().save_failed.as_mut().unwrap().0 = ago(6);
         fake.repair("save");
         vm.tick(GONE).await;
         assert!(fake.state().saved && !vm.in_use());
+    }
+
+    #[tokio::test]
+    async fn a_state_that_a_failed_save_has_left_is_never_used() {
+        let fake = Fake::saved();
+        let vm = started("left-over", &fake, "").await;
+        fake.delay("save", Duration::from_millis(200));
+        fake.fail("save", "the connection is broken");
+        let (s, progress) = (session("a", true), quiet());
+        let (result, ()) = tokio::join!(vm.save(&s, &progress), async {
+            until(|| asked(&fake, "save")).await;
+            // The file is complete, but the VM goes on.
+            fake.state().saved = true;
+        });
+        assert!(result.unwrap_err().to_string().contains("still runs"));
+        assert!(fake.state().on && !fake.state().saved);
     }
 
     #[tokio::test]
@@ -1835,7 +1992,7 @@ mod tests {
         let vm = started("later-run", &fake, "").await;
         fake.vanish();
         fake.start_by_somebody();
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         assert!(fake.state().on && !vm.in_use());
         assert_eq!(fake.calls(), ["start"]);
@@ -1873,7 +2030,7 @@ mod tests {
         next.check_holder(&session("a", true)).unwrap();
         next.tick(GONE).await;
         assert!(fake.state().on, "the session has its 60 seconds");
-        next.state().gone_since = Some(ago(2));
+        gone(&next, 2);
         next.tick(GONE).await;
         assert!(fake.state().saved && fake.state().usb.is_empty());
         assert_eq!(trace.lines(), ["done a"]);
@@ -1914,7 +2071,7 @@ mod tests {
         until(|| fake.state().on).await;
         next.tick(GONE).await;
         assert_eq!(next.state().ours.as_deref(), Some("1"));
-        next.state().gone_since = Some(ago(2));
+        gone(&next, 2);
         next.tick(GONE).await;
         assert!(fake.state().saved);
     }
@@ -1951,7 +2108,7 @@ mod tests {
     async fn a_vm_that_keeps_running_after_use() {
         let fake = Fake::saved();
         let vm = started("leave", &fake, "[vm.leave.lifecycle]\nstop = 'leave-running'").await;
-        vm.state().gone_since = Some(ago(2));
+        gone(&vm, 2);
         vm.tick(GONE).await;
         vm.tick(GONE).await;
         assert!(fake.state().on && !vm.in_use());

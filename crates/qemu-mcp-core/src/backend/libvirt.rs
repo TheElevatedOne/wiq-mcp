@@ -193,7 +193,15 @@ impl Libvirt {
     }
 
     pub fn checkpoint_delete(&self, name: &str) -> Result<()> {
-        Domain::lookup_snapshot_by_name(&self.domain()?, name, 0).map_err(plain)?.delete(0).map_err(plain)
+        let domain = self.domain()?;
+        let checkpoint = Domain::lookup_snapshot_by_name(&domain, name, 0).map_err(plain)?;
+        checkpoint.delete(0).map_err(plain).map_err(|e| match checkpoint.num_children(0) {
+            Ok(later @ 1..) => hinted(
+                format!("{name} cannot be deleted, {later} later checkpoint(s) build on it: {e:#}"),
+                "delete the later ones first. The VM has not changed",
+            ),
+            _ => e,
+        })
     }
 
     /// When the process of the VM began, in ms: libvirt writes this file at that moment.
@@ -352,6 +360,17 @@ impl Backend for Libvirt {
 
     fn usb_attached(&self) -> Result<Vec<UsbAddress>> {
         ours_among(&self.xml(false)?)
+    }
+
+    fn drop_outdated_state(&self) -> Result<bool> {
+        let domain = self.domain()?;
+        // In this order. A VM that runs after its state was seen has gone on since; one that is
+        // saved just now is paused.
+        if !domain.has_managed_save(0).map_err(plain)? || self.power()? != Power::Running {
+            return Ok(false);
+        }
+        domain.managed_save_remove(0).map_err(plain)?;
+        Ok(true)
     }
 
     fn has_booted(&self) -> Result<bool> {

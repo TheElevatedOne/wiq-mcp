@@ -2,23 +2,25 @@
 //! tools come from the table in the core, calls go to the daemon.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use futures_util::future::{BoxFuture, FutureExt};
 use qemu_mcp_core::config::Config;
-use qemu_mcp_core::ipc::{Call, Client, Session, Step};
+use qemu_mcp_core::ipc::{Call, Client, NotBegun, Session, Step};
 use qemu_mcp_core::reply::{Block, Reply};
 use qemu_mcp_core::tools::{self, Effect};
+use qemu_mcp_core::vm;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest, ElicitRequestParams,
     Implementation, InputRequest, InputRequiredResult, JsonObject, ListToolsResult, PaginatedRequestParams,
     ProgressNotificationParam, ProtocolVersion, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
-use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
+use rmcp::{ErrorData, Peer, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 /// Claude reads this at the start of a session, before it has seen any tool.
 const INSTRUCTIONS: &str = "\
@@ -47,29 +49,24 @@ before changing them, change them only if the task asks for it, and restore them
 - For unknown programs: vm_checkpoint create, vm_network off, then run them.
 - No personal accounts, passwords or keys go into the VM.";
 
+/// The daemon waits a little longer than this for the user.
+const CONSENT: Duration = Duration::from_secs(590);
+
 pub async fn run() -> Result<()> {
-    let service = Server::new().serve(rmcp::transport::stdio()).await?;
+    let link = Arc::new(Link::default());
+    tokio::spawn(stay_connected(link.clone()));
+    let service = Server::new(link).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
 }
 
-struct Server {
-    tools: Vec<Tool>,
-    client: Mutex<Option<Arc<Client>>>,
-    /// Calls that wait for the user's answer, for clients that ask in a second request.
-    parked: std::sync::Mutex<HashMap<String, Call>>,
-    next: AtomicU64,
-}
+/// The connection to the daemon, made when it is needed.
+#[derive(Default)]
+struct Link(tokio::sync::Mutex<Option<Arc<Client>>>);
 
-impl Server {
-    fn new() -> Self {
-        let tools = tools::all().into_iter().filter(|t| !t.hidden).map(describe).collect();
-        Self { tools, client: Mutex::new(None), parked: Default::default(), next: AtomicU64::new(1) }
-    }
-
-    /// The connection to the daemon, made when the first tool is called.
+impl Link {
     async fn client(&self) -> Result<Arc<Client>> {
-        let mut slot = self.client.lock().await;
+        let mut slot = self.0.lock().await;
         if let Some(client) = slot.as_ref().filter(|c| c.is_alive()) {
             return Ok(client.clone());
         }
@@ -79,14 +76,70 @@ impl Server {
         *slot = Some(client.clone());
         Ok(client)
     }
+}
+
+/// The daemon takes a session without a connection for ended and saves its VM. So stay
+/// connected while a VM is in use: after a crash of the daemon, after a restart of this
+/// server in the same session, and when the session has started the VM from a terminal.
+async fn stay_connected(link: Arc<Link>) {
+    let mut pause = Duration::from_secs(5);
+    loop {
+        if !vm::left_behind().is_empty() {
+            match link.client().await {
+                Ok(client) => {
+                    pause = Duration::from_secs(5);
+                    client.ended().await;
+                }
+                // A daemon that cannot start is not worth trying all the time.
+                Err(_) => pause = (pause * 2).min(Duration::from_secs(300)),
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+struct Server {
+    tools: Vec<Tool>,
+    link: Arc<Link>,
+    /// Calls that wait for the user's answer, for clients that ask in a second request.
+    parked: Mutex<HashMap<String, (Instant, Call)>>,
+    next: AtomicU64,
+}
+
+impl Server {
+    fn new(link: Arc<Link>) -> Self {
+        let tools = tools::all().into_iter().filter(|t| !t.hidden).map(describe).collect();
+        Self { tools, link, parked: Mutex::default(), next: AtomicU64::new(1) }
+    }
+
+    async fn begin(&self, tool: &str, args: Value, cx: &RequestContext<RoleServer>) -> Result<CallToolResponse> {
+        for _ in 0..2 {
+            let call = self.link.client().await?.call(tool, args.clone());
+            let result = match call {
+                Ok(call) => self.drive(call, cx).await,
+                Err(e) => Err(e),
+            };
+            // The daemon ends when it was idle for some minutes, maybe right now.
+            if !result.as_ref().is_err_and(|e| e.is::<NotBegun>()) {
+                return result;
+            }
+        }
+        self.drive(self.link.client().await?.call(tool, args)?, cx).await
+    }
 
     async fn drive(&self, mut call: Call, cx: &RequestContext<RoleServer>) -> Result<CallToolResponse> {
         let token = cx.meta.get_progress_token();
         let mut steps = 0.0;
+        let mut question: Option<BoxFuture<bool>> = None;
         loop {
             let step = tokio::select! {
                 step = call.next() => step?,
                 _ = cx.ct.cancelled() => anyhow::bail!("cancelled"),
+                Some(agreed) = async { Some(question.as_mut()?.await) } => {
+                    question = None;
+                    call.answer(agreed);
+                    continue;
+                }
             };
             match step {
                 Step::Progress(text) => {
@@ -96,26 +149,40 @@ impl Server {
                         let _ = cx.peer.notify_progress(note).await;
                     }
                 }
-                Step::Confirm(question) => {
+                Step::Confirm(text) => {
                     let can_ask =
                         cx.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.supports_form());
                     if !can_ask {
-                        call.answer(false)?;
-                        continue;
+                        call.answer(false);
+                    } else if cx.protocol_version().is_some_and(|v| v >= ProtocolVersion::V_2026_07_28) {
+                        return Ok(self.park(call, text).into());
+                    } else {
+                        question = Some(consent(cx.peer.clone(), text).boxed());
                     }
-                    if cx.protocol_version().is_some_and(|v| v >= ProtocolVersion::V_2026_07_28) {
-                        let state = format!("confirm-{}", self.next.fetch_add(1, Ordering::Relaxed));
-                        let requests = [("confirm".to_owned(), ask(question))].into_iter().collect();
-                        self.parked.lock().unwrap().insert(state.clone(), call);
-                        return Ok(InputRequiredResult::new(Some(requests), Some(state)).into());
-                    }
-                    let answer = cx.peer.elicit::<Consent>(question).await;
-                    call.answer(matches!(answer, Ok(Some(Consent { agree: true }))))?;
                 }
                 Step::Done(reply) => return Ok(result(reply).into()),
             }
         }
     }
+
+    /// Keeps a call until the client comes back with the user's answer.
+    fn park(&self, call: Call, question: String) -> InputRequiredResult {
+        let state = format!("confirm-{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+        parked.retain(|_, (since, _)| since.elapsed() < CONSENT);
+        parked.insert(state.clone(), (Instant::now(), call));
+        let requests = [("confirm".to_owned(), ask(question))].into_iter().collect();
+        InputRequiredResult::new(Some(requests), Some(state))
+    }
+
+    fn unpark(&self, state: &str) -> Option<Call> {
+        self.parked.lock().unwrap_or_else(|e| e.into_inner()).remove(state).map(|(_, call)| call)
+    }
+}
+
+/// Asks the user in the middle of a call, as clients before 2026-07-28 expect it.
+async fn consent(peer: Peer<RoleServer>, question: String) -> bool {
+    matches!(peer.elicit_with_timeout(question, Some(CONSENT)).await, Ok(Some(Consent { agree: true })))
 }
 
 /// The form that the user sees.
@@ -184,23 +251,17 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         cx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let parked = request.request_state.as_ref().and_then(|state| self.parked.lock().unwrap().remove(state));
+        if self.get_tool(&request.name).is_none() {
+            return Err(ErrorData::invalid_params(format!("there is no tool {}", request.name), None));
+        }
+        let parked = request.request_state.as_ref().and_then(|state| self.unpark(state));
         let outcome = match parked {
             Some(call) => {
                 let answer = request.input_responses.as_ref().and_then(|r| r.get("confirm"));
-                let agreed = answer.is_some_and(|a| a["action"] == "accept" && a["content"]["agree"] == true);
-                match call.answer(agreed) {
-                    Ok(()) => self.drive(call, &cx).await,
-                    Err(e) => Err(e),
-                }
+                call.answer(answer.is_some_and(|a| a["action"] == "accept" && a["content"]["agree"] == true));
+                self.drive(call, &cx).await
             }
-            None => {
-                let args = request.arguments.map_or(Value::Null, Value::Object);
-                match self.client().await.and_then(|client| client.call(&request.name, args)) {
-                    Ok(call) => self.drive(call, &cx).await,
-                    Err(e) => Err(e),
-                }
-            }
+            None => self.begin(&request.name, request.arguments.map_or(Value::Null, Value::Object), &cx).await,
         };
         // A tool that fails is an answer that Claude should read, not an error of the protocol.
         Ok(outcome.unwrap_or_else(|e| result(Reply::failure(&e)).into()))
@@ -218,7 +279,7 @@ mod tests {
 
     #[test]
     fn only_public_tools_are_offered() {
-        let server = Server::new();
+        let server = Server::new(Arc::default());
         assert!(server.get_tool("screenshot").is_some());
         assert!(server.get_tool("setup").is_none());
     }
