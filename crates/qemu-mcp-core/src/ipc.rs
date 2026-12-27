@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -66,23 +66,38 @@ pub struct Session {
     /// An MCP server that stays connected as long as its session lives. Commands in a
     /// terminal connect once per call.
     pub lasting: bool,
+    /// Somebody at a terminal, who may decide about the VMs of all sessions.
+    #[serde(default)]
+    pub person: bool,
 }
 
 impl Session {
     /// The session of this process, told apart by `session_env`, or by the terminal.
     pub fn current(session_env: &str, pass_env: &[String], lasting: bool) -> Self {
-        let id = std::env::var(session_env).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+        let told = std::env::var(session_env).ok().filter(|v| !v.is_empty());
+        // Commands of Claude have no terminal, and they inherit one variable at least.
+        let person = !lasting
+            && told.is_none()
+            && std::env::var_os("CLAUDECODE").is_none()
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal();
+        let id = told.unwrap_or_else(|| {
             // SAFETY: getppid and getsid have no preconditions.
             let sid = unsafe { libc::getsid(0) };
             if lasting { format!("mcp-{}", std::process::id()) } else { format!("terminal-{sid}") }
         });
         let env = pass_env.iter().filter_map(|k| Some((k.clone(), std::env::var(k).ok()?))).collect();
-        Self { id, cwd: std::env::current_dir().unwrap_or_default(), env, lasting }
+        Self { id, cwd: std::env::current_dir().unwrap_or_default(), env, lasting, person }
+    }
+
+    /// Without a name of its own: the user, or a script.
+    pub fn is_terminal(&self) -> bool {
+        self.id.starts_with("terminal-")
     }
 
     /// How another session is told about this one.
     pub fn describe(&self) -> String {
-        format!("session {} in {}", self.id, self.cwd.display())
+        format!("{}{} in {}", if self.is_terminal() { "" } else { "session " }, self.id, self.cwd.display())
     }
 }
 
@@ -438,7 +453,7 @@ fn log_path() -> PathBuf {
 
 fn log_file() -> std::io::Result<(std::fs::File, std::fs::File)> {
     let path = log_path();
-    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")))?;
+    crate::private_dir(&crate::state_dir())?;
     let large = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20);
     let mut options = std::fs::OpenOptions::new();
     let file = options.create(true).append(!large).write(true).truncate(large).open(path)?;

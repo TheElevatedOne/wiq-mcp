@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::Permissions;
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::process::Stdio;
@@ -36,6 +36,8 @@ use crate::vm::{self, Vm};
 const LINGER: Duration = Duration::from_secs(300);
 /// A start or a save gets this long when the daemon has to end. systemd kills it after 90 s.
 const LAST_WORK: Duration = Duration::from_secs(85);
+/// And calls that are running get this long after it.
+const LAST_CALLS: Duration = Duration::from_secs(5);
 
 pub struct Daemon {
     config: Mutex<Option<(Option<SystemTime>, Arc<Config>)>>,
@@ -157,8 +159,7 @@ impl Daemon {
 
 pub async fn run() -> Result<()> {
     let dir = crate::runtime_dir();
-    let made = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
-    made.with_context(|| format!("cannot create {}", dir.display()))?;
+    crate::private_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     std::fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
     let Some(_lock) = only_one(&dir).await? else { return Ok(()) };
     let _ = std::fs::remove_file(socket_path());
@@ -214,22 +215,32 @@ pub async fn run() -> Result<()> {
             last_saves.spawn(async move { vm.save_for_good().await });
         }
     }
-    let deadline = Instant::now() + LAST_WORK;
-    while Instant::now() < deadline
-        && (!last_saves.is_empty() || daemon.vms().iter().any(|vm| vm.is_starting_or_saving()))
-    {
+    let begin = Instant::now();
+    let mut last_work = begin;
+    loop {
+        if !last_saves.is_empty() || daemon.vms().iter().any(|vm| vm.is_starting_or_saving()) {
+            last_work = Instant::now();
+        }
+        // What was asked for the start or the save, and other calls that are nearly done.
+        let calls = daemon.calls.load(Ordering::Acquire) > 0;
+        if begin.elapsed() > LAST_WORK || last_work.elapsed() > if calls { LAST_CALLS } else { Duration::ZERO } {
+            break;
+        }
         tokio::select! {
             Ok((stream, _)) = listener.accept() => drop(tokio::spawn(serve(daemon.clone(), stream))),
             Some(_) = last_saves.join_next() => {}
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     }
     let _ = std::fs::remove_file(socket_path());
+    // The last answers are on their way.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(())
 }
 
-/// Whether the user logs out or the computer shuts down. Then there is no next daemon: what
-/// this one leaves is deleted with the runtime folder, and the VM would lose its state.
+/// Whether the user logs out. Then no daemon comes after this one, and none would know what
+/// it has left: that is deleted with the runtime folder. When the computer shuts down,
+/// systemd ends the VM at the same moment, and only libvirt-guests.service can save it.
 async fn user_leaves() -> bool {
     let mut command = tokio::process::Command::new("systemctl");
     command.args(["--user", "is-system-running"]).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
