@@ -17,6 +17,7 @@ fn main() {
         ["window", title, file] => window::show(title, file),
         ["hang", title] => window::hang(title),
         ["hand", title, new_title] => window::hand_over(title, new_title),
+        ["/run", "/tn", qemu_mcp_proto::TASK_NAME] => run_the_task(),
         other => panic!("unknown: {other:?}"),
     }
 }
@@ -82,6 +83,14 @@ fn lock(file: &str, ms: u64) {
     let _file = std::fs::File::options().read(true).write(true).share_mode(0).open(file).unwrap();
     println!("locked");
     std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+/// What the Task Scheduler does with the task of the helper.
+#[cfg(windows)]
+fn run_the_task() {
+    let helper = format!(r"{}\qemu-mcp-guest.exe", qemu_mcp_proto::GUEST_DIR);
+    let started = std::process::Command::new(helper).env("QEMU_MCP_STARTED_BY", "task").spawn();
+    println!("{started:?}");
 }
 
 /// Every connection gets back what it sends, and a word at the end.
