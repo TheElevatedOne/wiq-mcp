@@ -33,6 +33,9 @@ jobs:
           # Arch has the newest toolchain: a new lint or format rule is a warning, not a failure.
           cargo fmt --all --check || echo "::warning::cargo fmt would change files"
           cargo clippy --release --locked
+      - name: Test
+        # The tests use libvirt's test driver, so they need no virtual machine and no running libvirt.
+        run: cargo test --locked
       - name: Completions are up to date
         run: |
           ./target/release/qemu-mcp completions bash | diff - completions/qemu-mcp.bash

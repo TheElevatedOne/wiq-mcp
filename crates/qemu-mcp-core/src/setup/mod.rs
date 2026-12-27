@@ -43,7 +43,9 @@ pub async fn run(cx: &Context, vm: &Arc<Vm>) -> Result<Reply> {
         )
     })?;
     let was_in_use = vm.state().ours.is_some();
-    let mut lines = vm.start(&cx.session, "setting the guest up", &cx.progress).await?;
+    // What the session has said about its work stays.
+    let purpose = if vm.state().holder.is_some() { "" } else { "setting the guest up" };
+    let mut lines = vm.start(&cx.session, purpose, &cx.progress).await?;
 
     for port in add_channels(vm).await? {
         lines.push(format!("Added the channel {port} to the VM."));

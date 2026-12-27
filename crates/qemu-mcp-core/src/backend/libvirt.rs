@@ -363,6 +363,17 @@ impl Backend for Libvirt {
         ours_among(&self.xml(false)?)
     }
 
+    fn drop_outdated_state(&self) -> Result<bool> {
+        let domain = self.domain()?;
+        // In this order. A VM that runs after its state was seen has gone on since; one that is
+        // saved just now is paused.
+        if !domain.has_managed_save(0).map_err(plain)? || self.power()? != Power::Running {
+            return Ok(false);
+        }
+        domain.managed_save_remove(0).map_err(plain)?;
+        Ok(true)
+    }
+
     fn has_booted(&self) -> Result<bool> {
         // libvirt's fake driver calls every start a boot.
         if self.uri.starts_with("test:") {

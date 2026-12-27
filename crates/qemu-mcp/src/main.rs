@@ -1,6 +1,7 @@
 mod serve;
 
-use std::io::{IsTerminal, Write};
+use std::fmt::Display;
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -8,9 +9,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use qemu_mcp_core::config::Config;
-use qemu_mcp_core::ipc::{Client, Session, Step};
+use qemu_mcp_core::ipc::{Client, NotBegun, Session, Step};
 use qemu_mcp_core::reply::{Block, Reply};
 use qemu_mcp_core::{daemon, tools};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// Virtual machines that Claude starts and uses by itself.
@@ -86,8 +88,7 @@ enum VmCommand {
     /// Start the VM from its saved state and wait until it can be used
     Start {
         /// What for, shown to others who want to use the VM
-        #[arg(default_value = "used from a terminal")]
-        purpose: String,
+        purpose: Option<String>,
     },
     /// Take USB devices back, save the VM and turn it off
     Save,
@@ -185,6 +186,7 @@ enum ConfigAction {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json = cli.json;
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -198,10 +200,24 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("{}", Reply::failure(&e).plain());
+            let reply = Reply::failure(&e);
+            // Whoever asked for JSON reads standard output.
+            let _ = if json { print_json(&reply) } else { print(&reply, None) };
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prints a result. That nobody reads on, as with `qemu-mcp tools | head -1`, is no error.
+fn say(text: impl Display) -> Result<()> {
+    match writeln!(std::io::stdout(), "{text}") {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => std::process::exit(0),
+        result => result.context("cannot write the result"),
+    }
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    say(serde_json::to_string(value)?)
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
@@ -210,11 +226,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Serve => return serve::run().await.map(|()| ExitCode::SUCCESS),
         Command::Daemon => return daemon::run().await.map(|()| ExitCode::SUCCESS),
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "qemu-mcp", &mut std::io::stdout());
-            return Ok(ExitCode::SUCCESS);
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "qemu-mcp", &mut script);
+            return say(String::from_utf8_lossy(&script).trim_end()).map(|()| ExitCode::SUCCESS);
         }
-        Command::Config { action } => return config(action),
-        Command::Tools { tool } => return list_tools(tool.as_deref(), cli.json),
+        Command::Config { action } => return config(action, cli.json).map(|()| ExitCode::SUCCESS),
+        Command::Tools { tool } => return list_tools(tool.as_deref(), cli.json).map(|()| ExitCode::SUCCESS),
         Command::Setup { name } => ("setup".into(), json!({ "vm": name })),
         Command::Doctor { name } => ("doctor".into(), json!({ "vm": name })),
         Command::Vm(VmCommand::Start { purpose }) => ("vm_start".into(), json!({ "purpose": purpose })),
@@ -261,9 +278,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
     let reply = call(&tool, Value::Object(args)).await?;
     if cli.json {
-        println!("{}", serde_json::to_string(&reply)?);
+        print_json(&reply)?
     } else {
-        print(&reply, picture)?;
+        print(&reply, picture)?
     }
     Ok(if reply.failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
@@ -274,16 +291,28 @@ fn word<T: ValueEnum>(value: T) -> String {
 }
 
 async fn call(tool: &str, args: Value) -> Result<Reply> {
-    let config = Config::load()?;
+    // With a mistake in the config a running VM can still be saved. The daemon names the mistake.
+    let config = Config::load().unwrap_or_default();
     let session = Session::current(&config.defaults.session_env, &config.hooks.pass_env, false);
-    let client = Client::connect(session).await?;
+    let mut tries = 0;
+    loop {
+        let client = Client::connect(session.clone()).await?;
+        match drive(&client, tool, args.clone()).await {
+            // The daemon was just about to end.
+            Err(e) if e.is::<NotBegun>() && tries < 3 => tries += 1,
+            result => return result,
+        }
+    }
+}
+
+async fn drive(client: &Client, tool: &str, args: Value) -> Result<Reply> {
     let mut call = client.call(tool, args)?;
     let shows_progress = std::io::stderr().is_terminal();
     loop {
         match call.next().await? {
             Step::Progress(text) if shows_progress => eprint!("\r\x1b[K{text}"),
             Step::Progress(_) => {}
-            Step::Confirm(question) => call.answer(ask(&question)?)?,
+            Step::Confirm(question) => call.answer(ask(&question)?),
             Step::Done(reply) => {
                 if shows_progress {
                     eprint!("\r\x1b[K");
@@ -308,58 +337,67 @@ fn ask(question: &str) -> Result<bool> {
     Ok(answer.trim().eq_ignore_ascii_case("yes"))
 }
 
+/// Results go to standard output, errors to standard error.
 fn print(reply: &Reply, mut picture: Option<PathBuf>) -> Result<()> {
     for block in &reply.blocks {
         match block {
             Block::Text { text } if reply.failed => eprintln!("{text}"),
-            Block::Text { text } => println!("{text}"),
-            Block::Image { .. } => {
-                if let (Some(path), Some(bytes)) = (picture.take(), block.image_bytes()) {
+            Block::Text { text } => say(text)?,
+            Block::Image { .. } => match (picture.take(), block.image_bytes()) {
+                (Some(path), Some(bytes)) => {
                     std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
-                    println!("Saved as {}", path.display());
+                    say(format!("Saved as {}", path.display()))?;
                 }
-            }
+                _ => eprintln!("[a picture: `qemu-mcp shot FILE` saves one, --json prints it as base64]"),
+            },
         }
     }
     Ok(())
 }
 
-fn config(action: ConfigAction) -> Result<ExitCode> {
+fn config(action: ConfigAction, as_json: bool) -> Result<()> {
+    let path = Config::path();
     match action {
-        ConfigAction::Path => println!("{}", Config::path().display()),
-        ConfigAction::Example => print!("{}", include_str!("../../../data/config.example.toml")),
+        ConfigAction::Path if as_json => print_json(&json!({ "path": path })),
+        ConfigAction::Path => say(path.display()),
+        ConfigAction::Example => say(include_str!("../../../data/config.example.toml").trim_end()),
         ConfigAction::Check => {
             let config = Config::load()?;
-            let names = config.vm.keys().cloned().collect::<Vec<_>>().join(", ");
-            println!("{} is valid. VMs: {names}", Config::path().display());
+            let names: Vec<&str> = config.vm.keys().map(String::as_str).collect();
+            if as_json {
+                return print_json(&json!({ "path": path, "vms": names }));
+            }
+            if names.is_empty() {
+                bail!("{} is valid, but it has no VM. Add a section [vm.NAME]", path.display());
+            }
+            say(format!("{} is valid. VMs: {}", path.display(), names.join(", ")))
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
-fn list_tools(only: Option<&str>, as_json: bool) -> Result<ExitCode> {
-    let tools = tools::all();
+fn list_tools(only: Option<&str>, as_json: bool) -> Result<()> {
+    let mut tools = tools::all();
+    if let Some(name) = only {
+        tools.retain(|t| t.name == name);
+        if tools.is_empty() {
+            bail!("there is no tool {name}. `qemu-mcp tools` lists them");
+        }
+    }
     if as_json {
         let list: Vec<Value> = tools
             .iter()
-            .filter(|t| only.is_none_or(|o| o == t.name))
             .map(|t| json!({ "name": t.name, "description": t.description, "arguments": t.schema }))
             .collect();
-        println!("{}", serde_json::to_string_pretty(&list)?);
-        return Ok(ExitCode::SUCCESS);
+        return say(serde_json::to_string_pretty(&list)?);
     }
-    match only {
-        Some(name) => {
-            let tool = tools.iter().find(|t| t.name == name).with_context(|| format!("there is no tool {name}"))?;
-            println!("{}\n\n{}", tool.description, serde_json::to_string_pretty(&tool.schema["properties"])?);
-        }
-        None => {
-            for tool in &tools {
-                println!("{:<14} {}", tool.name, tool.title);
-            }
+    for tool in &tools {
+        if only.is_some() {
+            say(format!("{}\n\n{}", tool.description, serde_json::to_string_pretty(&tool.schema["properties"])?))?;
+        } else {
+            say(format!("{:<14} {}", tool.name, tool.title))?;
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -19,15 +19,26 @@ pub struct StatusArgs {
 }
 
 pub async fn status(cx: &Context, args: StatusArgs) -> Result<Reply> {
-    let config = cx.daemon.config()?;
-    let names: Vec<String> = match args.vm {
+    let mut text = format!("RAM available on the host: {}\n", human_size(available_ram().unwrap_or(0)));
+    let names = match args.vm {
         Some(name) => vec![name],
-        None => config.vm.keys().cloned().collect(),
+        None => {
+            // A VM that is in use can have lost its place in the config.
+            let mut names: Vec<String> =
+                cx.daemon.vms().iter().filter(|vm| vm.in_use()).map(|vm| vm.name.clone()).collect();
+            match cx.daemon.config() {
+                Ok(config) => names.extend(config.vm.keys().cloned()),
+                Err(e) if names.is_empty() => return Err(e),
+                Err(e) => text += &format!("The config cannot be used: {e:#}\n"),
+            }
+            names.sort();
+            names.dedup();
+            names
+        }
     };
     if names.is_empty() {
         bail!("the config has no VM yet: {}", crate::config::Config::path().display());
     }
-    let mut text = format!("RAM available on the host: {}\n", human_size(available_ram().unwrap_or(0)));
     for name in names {
         let vm = cx.daemon.vm(Some(&name))?;
         text += &match describe(cx, &vm).await {
@@ -49,6 +60,7 @@ async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
     }
     text.push('\n');
     let helper = vm.guest.helper_connected().await.map(|h| h.version.clone());
+    let outdated = vm.in_use() && cx.daemon.config().is_ok_and(|c| c.text != vm.global.text);
     let state = vm.state();
     match &state.holder {
         Some(holder) => {
@@ -62,6 +74,12 @@ async fn describe(cx: &Context, vm: &Vm) -> Result<String> {
     }
     if !power.is_on() {
         return Ok(text);
+    }
+    if let Some((at, error)) = &state.save_failed {
+        text += &format!("  the last save failed {} min ago: {error}\n", at.elapsed().as_secs() / 60);
+    }
+    if outdated {
+        text += "  the config has changed since. That counts after the next vm_save\n";
     }
     if let Some(version) = helper {
         text += &format!("  helper {version} connected\n");
@@ -132,12 +150,13 @@ pub async fn save(cx: &Context, args: SaveArgs) -> Result<Reply> {
                 vm.name
             )));
         }
-        let minutes = vm.global.defaults.idle_save_minutes;
-        return Ok(Reply::text(format!(
-            "{} is free and keeps running. It is saved after {minutes} min if nobody uses it.",
-            vm.name
-        )));
+        let when = match vm.global.defaults.idle_save_minutes {
+            0 => "It is not saved by itself, because idle_save_minutes is 0.".to_owned(),
+            minutes => format!("It is saved after {minutes} min if nobody uses it."),
+        };
+        return Ok(Reply::text(format!("{} is free and keeps running. {when}", vm.name)));
     }
+    cx.take_over(&vm, "Save it anyway").await?;
     Ok(Reply::text(vm.save(&cx.session, &cx.progress).await?.join("\n")))
 }
 
@@ -183,10 +202,13 @@ pub struct CheckpointArgs {
 }
 
 pub async fn checkpoint(cx: &Context, args: CheckpointArgs) -> Result<Reply> {
-    let vm = match args.action {
-        CheckpointAction::List => cx.any_vm(&args.vm)?,
-        _ => cx.vm(&args.vm)?,
-    };
+    let vm = cx.any_vm(&args.vm)?;
+    if let CheckpointAction::Restore = args.action {
+        cx.take_over(&vm, "Go on anyway").await?;
+    }
+    if !matches!(args.action, CheckpointAction::List) {
+        vm.check_holder(&cx.session)?;
+    }
     if vm.backend.libvirt().is_none() {
         bail!("checkpoints need backend = \"libvirt\"");
     }
@@ -220,6 +242,8 @@ pub async fn checkpoint(cx: &Context, args: CheckpointArgs) -> Result<Reply> {
             if captures > 0 {
                 bail!("stop the running captures first");
             }
+            // No device may come into the VM meanwhile, and no save may begin.
+            let _turn = vm.hardware().await?;
             cx.progress("Writing disk and memory. The VM stands still meanwhile");
             vm.guest.disconnect().await;
             let (id, description) = (name.clone(), args.description);
@@ -288,8 +312,10 @@ pub struct PowerArgs {
 
 pub async fn power(cx: &Context, args: PowerArgs) -> Result<Reply> {
     let vm = cx.any_vm(&args.vm)?;
+    cx.take_over(&vm, "Go on anyway").await?;
     let power = on(&vm.backend, |b| b.power()).await?;
-    if vm.state().holder.is_some() || power.is_on() {
+    // Who has not started the VM does not know what is open in it. The user is asked anyway.
+    if vm.state().holder.is_some() || (power.is_on() && !cx.session.person) {
         vm.check_holder(&cx.session)?;
     }
     let starts = vm.starts();

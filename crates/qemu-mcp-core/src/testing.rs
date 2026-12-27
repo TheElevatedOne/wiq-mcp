@@ -222,6 +222,13 @@ impl Backend for Fake {
         Ok(self.state().usb.clone())
     }
 
+    fn drop_outdated_state(&self) -> Result<bool> {
+        let mut state = self.state();
+        let outdated = state.on && !state.paused && state.saved;
+        state.saved &= !outdated;
+        Ok(outdated)
+    }
+
     fn has_viewer(&self) -> bool {
         self.state().viewer
     }
@@ -242,7 +249,7 @@ pub fn folder() -> PathBuf {
 
 pub fn session(id: &str, lasting: bool) -> Session {
     let env = BTreeMap::from([("CLAUDE_CODE_SESSION_ID".to_owned(), id.to_owned())]);
-    Session { id: id.into(), cwd: std::env::temp_dir(), env, lasting }
+    Session { id: id.into(), cwd: std::env::temp_dir(), env, lasting, person: false }
 }
 
 /// A VM called `name` around a fake. A second one with the same name is what a new daemon

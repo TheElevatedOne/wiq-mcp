@@ -263,15 +263,31 @@ impl Context {
         if !vm.config.confirm.actions.contains(&action) {
             return Ok(());
         }
-        let answer = (self.confirm)(question);
-        match tokio::time::timeout(Duration::from_secs(600), answer).await {
-            Ok(Ok(true)) => Ok(()),
-            _ => Err(hinted(
-                "the user has not agreed, so nothing was done",
-                "go on without it, or ask the user. They can also run the same call in a terminal with \
-                 `qemu-mcp call`, which asks them there",
-            )),
+        if self.ask(question).await {
+            return Ok(());
         }
+        Err(hinted(
+            "the user has not agreed, so nothing was done",
+            "go on without it, or ask the user. They can also run the same call in a terminal with \
+             `qemu-mcp call`, which asks them there",
+        ))
+    }
+
+    async fn ask(&self, question: String) -> bool {
+        let answer = (self.confirm)(question);
+        matches!(tokio::time::timeout(Duration::from_secs(600), answer).await, Ok(Ok(true)))
+    }
+
+    /// The user can take a VM from a session, at a terminal and after a question. Another
+    /// session cannot, and gets the usual refusal later.
+    async fn take_over(&self, vm: &Vm, what: &str) -> Result<()> {
+        let Some(holder) = vm.other_holder(&self.session).filter(|_| self.session.person) else { return Ok(()) };
+        let purpose = if holder.purpose.is_empty() { "no purpose given" } else { &holder.purpose };
+        let who = holder.session.describe();
+        if self.ask(format!("{} is in use by {who}: {purpose}. {what}?", vm.name)).await {
+            vm.take_from(&holder, &self.session)?;
+        }
+        Ok(())
     }
 
     /// Folders of the host that may be read or written: the config, or this project.
