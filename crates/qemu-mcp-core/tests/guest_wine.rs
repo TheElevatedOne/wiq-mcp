@@ -475,6 +475,21 @@ async fn launching(desk: &Desk) -> Result<()> {
         act(&helper, window.hwnd, WindowAct::Close).await?;
         window_until(&helper, "a document", |w| w.is_none()).await?;
     }
+    // While a program hangs in front of all others.
+    let hanging = launch(&helper, PROGRAM, &["hang", "Hanging"], false, 15_000).await?;
+    let title = "Odd \"quo te\" & %PATH% ^(x) \\\"日本\" \\";
+    for limited in [false, true] {
+        let begin = Instant::now();
+        let started = launch(&helper, PROGRAM, &["window", title, r"C:\test\typed"], limited, 15_000).await?;
+        println!("  beside a hanging one after {:?}: {started:?}", begin.elapsed());
+        let window = started.window.context("no window")?;
+        ensure!(window.title == title && window.focused, "{window:?}");
+        ensure!(begin.elapsed() < Duration::from_secs(8), "it took {:?}", begin.elapsed());
+        act(&helper, window.hwnd, WindowAct::Close).await?;
+        window_until(&helper, "Odd", |w| w.is_none()).await?;
+    }
+    let end = cmd(&format!("taskkill /f /pid {}", hanging.pid));
+    ensure!(run(&helper, end).await?.0 == 0, "taskkill");
     let begin = Instant::now();
     let started = launch(&helper, PROGRAM, &["window", "Not waited for", r"C:\test\typed"], false, 0).await?;
     ensure!(started.pid != 0 && begin.elapsed() < Duration::from_secs(3), "{started:?} {:?}", begin.elapsed());

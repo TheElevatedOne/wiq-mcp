@@ -1,3 +1,4 @@
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use qemu_mcp_proto::{Rect, Window, WindowAct};
@@ -222,15 +223,27 @@ fn focus(window: HWND) -> Answer {
 
 /// Threads that share their input also share the right to set the window in front.
 fn share_input(front: HWND, target: HWND) {
-    // SAFETY: as above. A window that hangs would hold up this thread as well.
-    unsafe {
-        if IsHungAppWindow(front).as_bool() || IsHungAppWindow(target).as_bool() {
-            return;
-        }
-        let (here, there) = (GetCurrentThreadId(), GetWindowThreadProcessId(front, None));
-        if there != 0 && there != here && AttachThreadInput(here, there, true).as_bool() {
-            let _ = SetForegroundWindow(target);
-            let _ = AttachThreadInput(here, there, false);
-        }
+    // SAFETY: as above.
+    let (is_hung, there) = unsafe {
+        (IsHungAppWindow(front).as_bool() || IsHungAppWindow(target).as_bool(), GetWindowThreadProcessId(front, None))
+    };
+    if is_hung || there == 0 {
+        return;
     }
+    // Windows only notices after 5 seconds that a program hangs, and before that this would
+    // hang with it. So it happens on a thread that may be left behind.
+    let target = number(target);
+    let (done, is_done) = channel();
+    std::thread::spawn(move || {
+        // SAFETY: as above.
+        unsafe {
+            let here = GetCurrentThreadId();
+            if AttachThreadInput(here, there, true).as_bool() {
+                let _ = SetForegroundWindow(handle(target));
+                let _ = AttachThreadInput(here, there, false);
+            }
+        }
+        let _ = done.send(());
+    });
+    let _ = is_done.recv_timeout(Duration::from_secs(1));
 }
