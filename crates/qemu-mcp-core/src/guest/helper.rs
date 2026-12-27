@@ -298,8 +298,15 @@ impl Exchange {
 impl Drop for Exchange {
     fn drop(&mut self) {
         self.link.line.waiting.lock().unwrap().remove(&self.id);
-        if !self.done {
-            let _ = self.link.outgoing.try_send(encode(&Frame::Cancel { id: self.id }));
+        if self.done {
+            return;
+        }
+        let cancel = encode(&Frame::Cancel { id: self.id });
+        if let Err(mpsc::error::TrySendError::Full(cancel)) = self.link.outgoing.try_send(cancel) {
+            // The guest is behind with reading. It still has to hear this, or it would go on
+            // with something that nobody wants. This ends when it reads or is given up.
+            let outgoing = self.link.outgoing.clone();
+            std::thread::spawn(move || outgoing.blocking_send(cancel));
         }
     }
 }
@@ -307,4 +314,88 @@ impl Drop for Exchange {
 pub fn random() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// The side of the guest, played by the test.
+    struct Guest {
+        stream: UnixStream,
+        decoder: Decoder,
+    }
+
+    impl Guest {
+        fn next(&mut self) -> Frame {
+            let mut buffer = vec![0; 256 * 1024];
+            loop {
+                if let Some(frame) = self.decoder.next_frame() {
+                    return frame;
+                }
+                let n = self.stream.read(&mut buffer).unwrap();
+                assert!(n > 0, "the host has gone");
+                self.decoder.push(&buffer[..n]);
+            }
+        }
+
+        fn send(&mut self, frame: &Frame) {
+            self.stream.write_all(&encode(frame)).unwrap();
+        }
+    }
+
+    async fn connected() -> (Arc<Helper>, Guest) {
+        let (host, stream) = UnixStream::pair().unwrap();
+        let (reader, closing) = (host.try_clone().unwrap(), host.try_clone().unwrap());
+        let close = move || drop(closing.shutdown(Shutdown::Both));
+        let io = ChannelIo { reader: Box::new(reader), writer: Box::new(host), close: Box::new(close) };
+        let mut guest = Guest { stream, decoder: Decoder::default() };
+        let answer = std::thread::spawn(move || {
+            let hello = guest.next();
+            guest.send(&hello);
+            guest
+        });
+        let helper = Helper::connect(io, Duration::from_secs(5)).await.unwrap();
+        (helper, answer.join().unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_arrives_although_the_guest_is_behind() {
+        let (helper, mut guest) = connected().await;
+        let exchange = helper.open(Op::FileWrite { path: "x".into() }).await.unwrap();
+        let id = exchange.id;
+        let block = vec![0; MAX_PAYLOAD];
+        while timeout(Duration::from_millis(100), exchange.send(&block)).await.is_ok() {}
+        drop(exchange);
+        let heard = tokio::task::spawn_blocking(move || {
+            loop {
+                if let Frame::Cancel { id } = guest.next() {
+                    return id;
+                }
+            }
+        });
+        assert_eq!(timeout(Duration::from_secs(10), heard).await.unwrap().unwrap(), id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_requests_end_with_their_helper() {
+        let (helper, mut guest) = connected().await;
+        let mut waiting = helper.open(Op::Info).await.unwrap();
+        guest.send(&Frame::Hello { protocol: PROTOCOL, version: VERSION.into(), nonce: 0 });
+        let error = timeout(Duration::from_secs(5), waiting.next()).await.unwrap().err().unwrap();
+        assert!(error.to_string().contains("started anew"), "{error:#}");
+        assert!(!helper.is_alive());
+
+        let (helper, _guest) = connected().await;
+        let mut waiting = helper.open(Op::Info).await.unwrap();
+        helper.close().await;
+        let error = timeout(Duration::from_secs(5), waiting.next()).await.unwrap().err().unwrap();
+        assert!(error.to_string().contains("was closed"), "{error:#}");
+        assert!(helper.open(Op::Info).await.is_err());
+    }
 }
