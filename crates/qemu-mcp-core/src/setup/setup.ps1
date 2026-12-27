@@ -10,6 +10,10 @@ if (-not $admin) {
 }
 
 New-Item -ItemType Directory -Force -Path $dir, "$dir\inbox", "$dir\captures", "$dir\jobs" | Out-Null
+# What lies here runs as administrator, so programs of a normal user may not put anything beside it.
+# Only the folder of the jobs takes new files from them, as folders in ProgramData usually do.
+icacls $dir /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+icacls "$dir\jobs" /grant '*S-1-5-32-545:(CI)(WD,AD,WEA,WA)' '*S-1-3-0:(OI)(CI)(IO)F' | Out-Null
 Start-Transcript -Path "$dir\setup.log" -Force | Out-Null
 $here = Split-Path -Parent $PSCommandPath
 
@@ -50,10 +54,14 @@ Set-Service 'QEMU-GA' -StartupType Automatic -ErrorAction SilentlyContinue
 Start-Service 'QEMU-GA' -ErrorAction SilentlyContinue
 
 Step 'helper'
-Stop-ScheduledTask -TaskName 'qemu-mcp helper' -ErrorAction SilentlyContinue
-Get-Process 'qemu-mcp-guest' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
-Copy-Item "$here\qemu-mcp-guest.exe" "$dir\qemu-mcp-guest.exe" -Force
+# Without the program beside this script, it is the running helper that has started the script.
+$isNew = Test-Path "$here\qemu-mcp-guest.exe"
+if ($isNew) {
+    Stop-ScheduledTask -TaskName 'qemu-mcp helper' -ErrorAction SilentlyContinue
+    Get-Process 'qemu-mcp-guest' -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+    Copy-Item "$here\qemu-mcp-guest.exe" "$dir\qemu-mcp-guest.exe" -Force
+}
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action = New-ScheduledTaskAction -Execute "$dir\qemu-mcp-guest.exe"
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
@@ -62,7 +70,7 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
     -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Priority 4
 Register-ScheduledTask -TaskName 'qemu-mcp helper' -Action $action -Trigger $trigger -Principal $principal `
     -Settings $settings -Force | Out-Null
-Start-ScheduledTask -TaskName 'qemu-mcp helper'
+if ($isNew) { Start-ScheduledTask -TaskName 'qemu-mcp helper' }
 
 Step 'no sleep, lock screen or screen saver'
 powercfg.exe /change monitor-timeout-ac 0

@@ -17,6 +17,7 @@ use crate::vm::{Job, Vm};
 #[serde(rename_all = "lowercase")]
 enum ShellArg {
     Powershell,
+    /// As in a .cmd file: a percent sign is written %%.
     Cmd,
     /// /bin/sh of a Linux guest.
     Sh,
@@ -326,7 +327,7 @@ pub async fn software(cx: &Context, args: SoftwareArgs) -> Result<Reply> {
     let mut reply = run_job(cx, &vm, Script::powershell(text), &title, Duration::from_secs(1500)).await?;
     for block in &mut reply.blocks {
         if let crate::reply::Block::Text { text } = block {
-            *text = without_progress_bars(text);
+            *text = narrow(&without_progress_bars(text));
         }
     }
     if reply.failed && args.action == SoftwareAction::Install {
@@ -349,6 +350,13 @@ fn without_progress_bars(text: &str) -> String {
     };
     let kept: Vec<&str> = text.lines().filter(|l| !is_noise(l)).collect();
     kept.join("\n")
+}
+
+/// winget pads its tables to the longest name of all. That is mostly blanks.
+fn narrow(text: &str) -> String {
+    let is_ruler = |line: &str| line.len() > 10 && line.bytes().all(|b| b == b'-');
+    let columns = |line: &str| line.split("  ").map(str::trim).filter(|c| !c.is_empty()).collect::<Vec<_>>().join("  ");
+    text.lines().filter(|l| !is_ruler(l.trim_end())).map(columns).collect::<Vec<_>>().join("\n")
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -486,5 +494,11 @@ mod tests {
     #[test]
     fn progress_bars_are_dropped() {
         assert_eq!(without_progress_bars("a\n  ██▒ 3 MB\n -\nb"), "a\nb");
+    }
+
+    #[test]
+    fn tables_without_padding() {
+        let table = "Name           Id              Version\n-------------------------------------\n7-Zip 26  7zip.7zip     26.02";
+        assert_eq!(narrow(table), "Name  Id  Version\n7-Zip 26  7zip.7zip  26.02");
     }
 }

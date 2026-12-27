@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
 use serde_json::{Value, json};
 use virt::connect::Connect;
-use virt::domain::{Domain, DomainRunningReason, DomainState, DomainStateReason};
+use virt::domain::{Domain, DomainPausedReason, DomainRunningReason, DomainState, DomainStateReason};
 use virt::enumutil::Enum;
 use virt::error::ErrorNumber;
 use virt::stream::Stream;
@@ -371,6 +371,16 @@ impl Backend for Libvirt {
         }
         domain.managed_save_remove(0).map_err(plain)?;
         Ok(true)
+    }
+
+    fn why_paused(&self) -> Option<String> {
+        let (_, reason) = self.domain().ok()?.state().ok()?;
+        let Enum::Known(DomainStateReason::Paused(Enum::Known(reason))) = reason else { return None };
+        match reason {
+            DomainPausedReason::IOError => Some("its disk could not be written. Is the disk of the host full?".into()),
+            DomainPausedReason::Watchdog => Some("its watchdog has stopped it".into()),
+            _ => None,
+        }
     }
 
     fn has_booted(&self) -> Result<bool> {
