@@ -51,8 +51,10 @@ pub async fn run(cx: &Context, vm: &Arc<Vm>) -> Result<Reply> {
         lines.push(format!("Added the channel {port} to the VM."));
     }
     if vm.guest.ready().await && vm.guest.agent().ping().await {
-        lines.push("Helper and guest agent already answer.".into());
         vm.update_helper().await?;
+        cx.progress("Checking the settings of the guest");
+        vm.guest.run(Script::powershell(SCRIPT), Duration::from_secs(300)).await?;
+        lines.push("Helper and guest agent already answered. Their settings are up to date.".into());
     } else {
         cx.progress("Preparing the setup disk");
         let image = crate::data_dir().join("setup").join(format!("{}.img", vm.name));
@@ -71,10 +73,10 @@ pub async fn run(cx: &Context, vm: &Arc<Vm>) -> Result<Reply> {
             Err(e) => lines.push(format!("The setup disk is still attached: {e:#}")),
         }
         lines.push("Drivers, guest agent and helper are installed.".into());
-        match script_log(cx, vm).await {
-            Ok(path) => lines.push(format!("Log of the setup script: {}", path.display())),
-            Err(e) => lines.push(format!("The setup script may not have ended: {e:#}")),
-        }
+    }
+    match script_log(cx, vm).await {
+        Ok(path) => lines.push(format!("Log of the setup script: {}", path.display())),
+        Err(e) => lines.push(format!("The setup script may not have ended: {e:#}")),
     }
     if !vm.guest.agent().ping().await {
         lines.push(
@@ -210,6 +212,7 @@ async fn script_log(cx: &Context, vm: &Arc<Vm>) -> Result<PathBuf> {
     let begin = Instant::now();
     let log = format!(r"{GUEST_DIR}\setup.log");
     let path = crate::data_dir().join("setup").join(format!("{}.log", vm.name));
+    std::fs::create_dir_all(path.parent().context("no folder")?)?;
     loop {
         let mut bytes = Vec::new();
         let result = vm

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use image::RgbImage;
-use qemu_mcp_proto::{FileEntry, OcrLine, Op, Rect, Tree, Window};
+use qemu_mcp_proto::{FileEntry, OcrLine, Op, Rect, Tree, Typed, Window};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -305,6 +305,10 @@ pub struct KeyboardArgs {
     /// Keys to press, after the text if both are given. Several presses are separated by
     /// spaces: "ctrl+a delete", "win+r", "tab tab enter".
     keys: Option<String>,
+    /// Paste the text instead of typing it: exact and quick, also for long text. The guest's
+    /// clipboard gets its old content back.
+    #[serde(default)]
+    paste: bool,
     #[serde(default)]
     via: Via,
     /// Return a screenshot once the screen has settled.
@@ -317,18 +321,26 @@ pub async fn keyboard(cx: &Context, args: KeyboardArgs) -> Result<Reply> {
     if args.text.is_none() && args.keys.is_none() {
         bail!("give text or keys");
     }
+    if args.paste && (args.via == Via::Host || args.text.is_none()) {
+        bail!("paste needs a text, and goes through the helper: leave out via=host");
+    }
     let mut done = Vec::new();
+    let mut differs = None;
     if let Some(text) = &args.text {
         let helper = match args.via {
             Via::Host => None,
-            Via::Guest => Some(vm.guest.helper().await?),
-            Via::Auto => vm.guest.helper().await.ok(),
+            Via::Auto if !args.paste => vm.guest.helper().await.ok(),
+            Via::Auto | Via::Guest => Some(vm.guest.helper().await?),
         };
         match helper {
-            Some(helper) => helper.ask::<()>(Op::TypeText { text: text.clone() }).await?,
+            Some(helper) => {
+                let op = Op::TypeText { text: text.clone(), paste: args.paste };
+                differs = helper.ask::<Typed>(op).await?.differs;
+            }
             None => type_on_host(&vm, text).await?,
         }
-        done.push(format!("Typed {}", count(text.chars().count(), "character")));
+        let how = if args.paste { "Pasted" } else { "Typed" };
+        done.push(format!("{how} {}", count(text.chars().count(), "character")));
     }
     if let Some(keys) = &args.keys {
         let chords = keys.split_whitespace().map(input::parse_chord).collect::<Result<Vec<_>>>()?;
@@ -338,8 +350,14 @@ pub async fn keyboard(cx: &Context, args: KeyboardArgs) -> Result<Reply> {
         }
         done.push(format!("Pressed {keys}"));
     }
-    let done = format!("{}.", done.join(". "));
-    if args.look { look(cx, &vm, Reply::text(done)).await } else { Ok(Reply::text(done)) }
+    let mut reply = Reply::text(format!("{}.", done.join(". ")));
+    if let Some(end) = differs {
+        let next = if args.paste { "look at it with screenshot" } else { "clear the control and use paste = true" };
+        reply = reply
+            .and_text(format!("But the control holds something else, some programs lose characters. Next: {next}."))
+            .and_text(from_guest("end of what the control holds", &end));
+    }
+    if args.look { look(cx, &vm, reply).await } else { Ok(reply) }
 }
 
 pub async fn type_on_host(vm: &Vm, text: &str) -> Result<()> {

@@ -105,8 +105,12 @@ pub enum Op {
     Ocr {
         area: Option<Rect>,
     },
+    /// [`Typed`]
     TypeText {
         text: String,
+        /// Through the clipboard, which gets back what it held.
+        #[serde(default)]
+        paste: bool,
     },
     ClipboardGet,
     ClipboardSet {
@@ -250,6 +254,14 @@ pub enum UiAct {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Acted {
     pub node: Node,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Typed {
+    /// The end of what the control holds now, if it can be read and lacks what was typed.
+    /// Some programs lose characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differs: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

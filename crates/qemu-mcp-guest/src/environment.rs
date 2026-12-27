@@ -1,16 +1,18 @@
 //! The variables of the user. They change while the helper runs: installers add to PATH.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use qemu_mcp_proto::GUEST_DIR;
+use qemu_mcp_proto::{Fault, GUEST_DIR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use crate::session::fault;
 use crate::system::Handle;
 
 /// Takes over the present variables. Programs that are started afterwards inherit them.
@@ -22,6 +24,16 @@ pub fn refresh() {
             // SAFETY: Windows guards its environment with a lock.
             unsafe { std::env::set_var(name, value) };
         }
+    }
+}
+
+/// Refuses names that Windows would misunderstand, and Rust not even take.
+pub fn check(variables: &BTreeMap<String, String>) -> Result<(), Fault> {
+    let is_wrong =
+        |(name, value): &(&String, &String)| name.is_empty() || name.contains(['=', '\0']) || value.contains('\0');
+    match variables.iter().find(is_wrong) {
+        Some((name, value)) => Err(fault(format!("Windows takes no variable {name:?} with the value {value:?}"))),
+        None => Ok(()),
     }
 }
 

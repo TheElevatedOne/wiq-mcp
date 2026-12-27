@@ -70,7 +70,7 @@ pub struct VmState {
     /// Counts the starts by this program.
     starts: u64,
     /// The VM is being saved or turned off, and no tool gets in any more.
-    closing: bool,
+    pub closing: bool,
     /// The sessions of all calls that are being worked on.
     calls: Vec<String>,
     pub last_used: Instant,
