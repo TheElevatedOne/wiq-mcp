@@ -87,7 +87,10 @@ fn new_address(device: &Device) -> UsbAddress {
 
 /// Finds the device that `wanted` means: `vendor:product`, `vendor`, a port or part of the name.
 pub fn find(wanted: &str, allowed: &[UsbPattern]) -> Result<(Device, UsbPattern)> {
-    let all = devices()?;
+    choose(&devices()?, wanted, allowed)
+}
+
+fn choose(all: &[Device], wanted: &str, allowed: &[UsbPattern]) -> Result<(Device, UsbPattern)> {
     let lower = wanted.to_lowercase();
     let pattern = UsbPattern::parse(wanted).or_else(|_| UsbPattern::parse(&format!("{wanted}:*"))).ok();
     let is_meant = |d: &Device| {
@@ -99,17 +102,22 @@ pub fn find(wanted: &str, allowed: &[UsbPattern]) -> Result<(Device, UsbPattern)
     if meant.is_empty() {
         return Err(hinted(format!("no USB device matches \"{wanted}\""), "call usb with action list"));
     }
-    let mut usable = meant.iter().filter_map(|d| {
+    let usable = meant.iter().filter_map(|d| {
         let pattern = allowed.iter().find(|p| p.matches(d.vendor, d.product))?;
         (!d.hub).then_some(((*d).clone(), *pattern))
     });
-    match (usable.next(), usable.next()) {
-        (Some(one), None) => Ok(one),
-        (Some(_), Some(_)) => bail!("several devices match \"{wanted}\". Name the port, such as {}", meant[0].port),
-        (None, _) => Err(hinted(
+    let mut usable: Vec<(Device, UsbPattern)> = usable.collect();
+    match usable.len() {
+        0 if meant[0].hub => bail!("{} {} is a hub. Attach the devices behind it", meant[0].id(), meant[0].name),
+        0 => Err(hinted(
             format!("{} {} is not in `usb.allow` of this VM", meant[0].id(), meant[0].name),
             "ask the user whether it may be added to the config. Never attach devices they are working with",
         )),
+        1 => Ok(usable.remove(0)),
+        _ => {
+            let ports: Vec<&str> = usable.iter().map(|(d, _)| d.port.as_str()).collect();
+            bail!("several devices match \"{wanted}\". Name the port: {}", ports.join(", "))
+        }
     }
 }
 
@@ -242,7 +250,12 @@ impl Vm {
 
     /// Some device left the bus. Marks the attachments that are no longer there.
     pub async fn usb_left(self: &Arc<Self>) {
-        let Ok(present) = devices() else { return };
+        if let Ok(present) = devices() {
+            self.usb_only(&present).await;
+        }
+    }
+
+    async fn usb_only(self: &Arc<Self>, present: &[Device]) {
         let stale: Vec<UsbAddress> = {
             let mut state = self.state();
             state
@@ -273,4 +286,65 @@ async fn back_on_linux(device: &Device) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Backend;
+    use crate::testing::{Fake, vm};
+
+    fn device(vendor: u16, product: u16, port: &str, address: u8) -> Device {
+        Device { vendor, product, name: "Pad of Somebody".into(), bus: 250, address, port: port.into(), hub: false }
+    }
+
+    #[test]
+    fn only_what_is_allowed_and_clear_is_chosen() {
+        let hub = Device { hub: true, name: "A Hub".into(), ..device(0x1234, 9, "3-1", 2) };
+        let all = [device(0x1234, 1, "3-1.1", 3), device(0x1234, 2, "3-1.2", 4), device(0xabcd, 1, "3-4", 5), hub];
+        let allowed = [UsbPattern::parse("1234:*").unwrap()];
+        let port = |wanted: &str| choose(&all, wanted, &allowed).map(|(d, _)| d.port).map_err(|e| format!("{e:#}"));
+        assert_eq!(port("1234:0002").unwrap(), "3-1.2");
+        assert_eq!(port("3-1.1").unwrap(), "3-1.1");
+        assert!(port("1234").unwrap_err().contains("3-1.1, 3-1.2"));
+        assert!(port("pad of").unwrap_err().contains("3-1.1, 3-1.2"));
+        assert!(port("abcd:0001").unwrap_err().contains("usb.allow"));
+        assert!(port("a hub").unwrap_err().contains("is a hub"));
+        assert!(port("5555:*").unwrap_err().contains("no USB device"));
+        assert!(choose(&all, "3-1.1", &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_device_is_followed_when_it_changes_its_id() {
+        let fake = Fake::running();
+        let vm = vm("usb-follow", &fake, "usb = { allow = [\"1234:*\"] }");
+        let old = device(0x1234, 1, "250-1", 7);
+        let address = new_address(&old);
+        fake.usb_attach(&address).unwrap();
+        vm.state().usb.push(Attachment {
+            history: vec![old.id()],
+            device: old.clone(),
+            address: Some(address),
+            pattern: UsbPattern::parse("1234:*").unwrap(),
+            gone_since: None,
+        });
+        vm.usb_only(&[old]).await;
+        assert_eq!(fake.state().usb.len(), 1);
+
+        // It restarts with other firmware. In between somebody else is plugged in.
+        vm.usb_only(&[]).await;
+        assert_eq!(fake.state().usb, []);
+        vm.usb_arrived(device(0xabcd, 1, "250-1", 8)).await;
+        assert_eq!(fake.state().usb, []);
+        vm.usb_arrived(device(0x1234, 2, "250-1", 9)).await;
+        assert_eq!(fake.state().usb.iter().map(|d| d.device).collect::<Vec<_>>(), [9]);
+
+        // And back, so fast that the end of the old one is noticed last.
+        vm.usb_arrived(device(0x1234, 1, "250-1", 10)).await;
+        assert_eq!(fake.state().usb.iter().map(|d| d.device).collect::<Vec<_>>(), [10]);
+        vm.usb_only(&[device(0x1234, 1, "250-1", 10)]).await;
+        assert_eq!(fake.state().usb.len(), 1);
+        assert_eq!(vm.state().usb[0].history, ["1234:0001", "1234:0002", "1234:0001"]);
+        assert_eq!(*vm.watched.lock().unwrap(), HashSet::from([(250, 10)]));
+    }
 }
