@@ -3,7 +3,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod environment;
+#[cfg(windows)]
 mod files;
+#[cfg(windows)]
+mod group;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
@@ -16,6 +20,8 @@ mod ocr;
 mod port;
 #[cfg(windows)]
 mod session;
+#[cfg(windows)]
+mod starter;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]
@@ -31,14 +37,25 @@ mod window;
 
 #[cfg(windows)]
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [option, folder] = args.as_slice()
+        && option == starter::OPTION
+    {
+        std::process::exit(starter::main(folder.as_ref()));
+    }
     system::prepare_process();
     // After an update the old helper needs a moment to end.
     if !system::is_only_instance() {
         return;
     }
+    std::thread::spawn(|| {
+        jobs::tidy();
+        update::tidy();
+    });
     loop {
         if let Ok(port) = port::Port::open() {
-            session::run(port);
+            // Nobody would start a helper again that a strange message has crashed.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session::run(port)));
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }

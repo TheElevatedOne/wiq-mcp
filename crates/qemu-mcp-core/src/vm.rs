@@ -725,7 +725,12 @@ impl Vm {
         let deadline = Instant::now() + self.config.start_timeout(resumed);
         let channel = self.config.channel();
         progress("Waiting for the guest".into());
+        // Before `setup` nobody inside could answer.
+        let deaf = channel == Channel::Helper && !self.has_helper_port().await;
         let ready = loop {
+            if deaf {
+                break false;
+            }
             let ready = match channel {
                 // Nobody inside answers, so the first picture has to do.
                 Channel::None => on(&self.backend, |b| b.screenshot()).await.is_ok_and(|p| !is_blank(&p)),
@@ -743,7 +748,11 @@ impl Vm {
             return Ok(lines);
         }
         if !ready {
-            let doctor = format!("`qemu-mcp doctor {}` names what is missing", self.name);
+            let doctor = if deaf {
+                format!("run `qemu-mcp setup {}` once", self.name)
+            } else {
+                format!("`qemu-mcp doctor {}` names what is missing", self.name)
+            };
             lines.push(format!("The guest does not answer. Only screenshot, mouse and keyboard work; {doctor}."));
             return Ok(lines);
         }
@@ -760,6 +769,12 @@ impl Vm {
             }
         }
         Ok(lines)
+    }
+
+    /// Whether the running VM has the device through which the helper talks. Yes in doubt.
+    async fn has_helper_port(&self) -> bool {
+        let ports = on(&self.backend, |b| b.libvirt().map(|l| l.channels(false)).transpose()).await;
+        !matches!(ports, Ok(Some(ports)) if ports.iter().all(|p| p != qemu_mcp_proto::PORT_NAME))
     }
 
     /// Sends a newer helper into the guest. Returns whether it did.
