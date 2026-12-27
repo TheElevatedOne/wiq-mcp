@@ -100,6 +100,8 @@ pub fn run(port: Port) {
     let mut decoder = Decoder::default();
     let mut buffer = vec![0; 256 * 1024];
     let mut failures = 0;
+    // Tells a host that still waits for answers of an earlier helper that they will not come.
+    let _ = link.send(&Frame::Hello { protocol: PROTOCOL, version: VERSION.into(), nonce: 0 });
     while failures < 40 {
         match link.port.read(&mut buffer) {
             Ok(0) | Err(_) => {
